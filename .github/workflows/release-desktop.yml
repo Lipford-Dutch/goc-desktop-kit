@@ -1,0 +1,432 @@
+# Builds, signs, checks and publishes one app's desktop installers. An app
+# calls it; docs/RELEASE.md has the caller and what the app keeps.
+#
+# What keeps the signing keys safe:
+# - `build-*` jobs run the app's code and its dependencies' code. They have no
+#   secrets and cannot write to the repository.
+# - `sign-*` jobs have the signing secrets. They check out this repository
+#   only, at the commit the app pinned, and never run anything they were given.
+# - `publish` can write to the app's releases. It has no other secret.
+name: Release desktop (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      product:
+        description: 'productName in tauri.conf.json, which names the .app and the disk image'
+        required: true
+        type: string
+      artifact_prefix:
+        description: 'First part of every file name on the release page'
+        required: true
+        type: string
+      desktop_dir:
+        description: 'Folder that holds src-tauri'
+        default: desktop
+        type: string
+      release_tag:
+        description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
+        default: ''
+        type: string
+      compare_with:
+        description: 'A published tag whose installers the new ones are compared with'
+        default: ''
+        type: string
+      wait_for_release:
+        description: 'Another workflow of the app creates the release: wait until it is published'
+        default: false
+        type: boolean
+      release_workflow:
+        description: 'File name of that workflow. If its run for this commit fails, the wait ends'
+        default: release.yml
+        type: string
+    secrets:
+      APPLE_CERT_P12:
+        required: false
+      APPLE_CERT_PASSWORD:
+        required: false
+      APPLE_SIGN_IDENTITY:
+        required: false
+      APPLE_ID:
+        required: false
+      APPLE_TEAM_ID:
+        required: false
+      APPLE_NOTARY_PASSWORD:
+        required: false
+      AZURE_CLIENT_ID:
+        required: false
+      AZURE_CLIENT_SECRET:
+        required: false
+      AZURE_TENANT_ID:
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: '22.24.0'
+  TAURI_CLI_VERSION: '2.13.1'
+
+jobs:
+  meta:
+    name: Decide what to build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.meta.outputs.sha }}
+      tag: ${{ steps.meta.outputs.tag }}
+      label: ${{ steps.meta.outputs.label }}
+      version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.meta.outputs.signed }}
+    steps:
+      - name: Check out the kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: kit
+          persist-credentials: false
+      - name: Resolve the tag to a commit
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          # Whether each set is there, never what is in it.
+          HAS_APPLE: ${{ secrets.APPLE_CERT_P12 != '' && secrets.APPLE_CERT_PASSWORD != '' && secrets.APPLE_ID != '' && secrets.APPLE_TEAM_ID != '' && secrets.APPLE_NOTARY_PASSWORD != '' }}
+          HAS_AZURE: ${{ secrets.AZURE_CLIENT_ID != '' && secrets.AZURE_CLIENT_SECRET != '' && secrets.AZURE_TENANT_ID != '' }}
+        run: bash kit/scripts/resolve-release.sh
+      - name: Check out the app at that commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.sha }}
+          path: app
+          persist-credentials: false
+      - name: Check the version
+        id: version
+        env:
+          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+          PRODUCT: ${{ inputs.product }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$TAG" >> "$GITHUB_OUTPUT"
+      - name: Check that the app says how to stage its server
+        run: |
+          test -f app/.github/actions/desktop-stage/action.yml || {
+            echo "::error::This commit has no .github/actions/desktop-stage. A tag from before the app moved to goc-desktop-kit is rebuilt with the workflow at that tag."
+            exit 1
+          }
+
+  # ---------------------------------------------------------------------------
+  # Building: the app's code, no secrets
+  # ---------------------------------------------------------------------------
+
+  build-macos:
+    name: Build (macOS)
+    needs: meta
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install the Tauri CLI
+        run: npm install -g "@tauri-apps/cli@$TAURI_CLI_VERSION"
+      - name: Stage the app's server
+        uses: ./.github/actions/desktop-stage
+        with:
+          label: ${{ needs.meta.outputs.label }}
+      - name: Build
+        working-directory: ${{ inputs.desktop_dir }}
+        run: tauri build --target aarch64-apple-darwin --bundles app -- --locked
+      - name: Pack
+        env:
+          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+          PRODUCT: ${{ inputs.product }}
+        # A tar keeps the links and permissions an artifact would lose.
+        run: tar -cf "$RUNNER_TEMP/app.tar" -C "$DESKTOP_DIR/src-tauri/target/aarch64-apple-darwin/release/bundle/macos" "$PRODUCT.app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}/app.tar
+          if-no-files-found: error
+          retention-days: 7
+
+  build-windows:
+    name: Build (Windows)
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install the Tauri CLI
+        shell: bash
+        run: npm install -g "@tauri-apps/cli@$TAURI_CLI_VERSION"
+      - name: Stage the app's server
+        uses: ./.github/actions/desktop-stage
+        with:
+          label: ${{ needs.meta.outputs.label }}
+      - name: Build
+        working-directory: ${{ inputs.desktop_dir }}
+        shell: pwsh
+        # tauri.cmd, not tauri: PowerShell drops the first `--` on its way to
+        # npm's .ps1 shim, and Tauri then refuses --locked.
+        run: tauri.cmd build --bundles nsis -- --locked
+      - name: Collect
+        shell: bash
+        env:
+          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+        run: |
+          mkdir unsigned
+          files=("$DESKTOP_DIR"/src-tauri/target/release/bundle/nsis/*-setup.exe)
+          test "${#files[@]}" -eq 1
+          cp "${files[0]}" unsigned/setup.exe
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-windows
+          path: unsigned/setup.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build (Linux)
+    needs: meta
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          package-manager-cache: false
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+      - name: Install the Tauri CLI
+        run: npm install -g "@tauri-apps/cli@$TAURI_CLI_VERSION"
+      - name: Stage the app's server
+        uses: ./.github/actions/desktop-stage
+        with:
+          label: ${{ needs.meta.outputs.label }}
+      - name: Build
+        working-directory: ${{ inputs.desktop_dir }}
+        env:
+          NO_STRIP: 'true'
+        run: tauri build --bundles deb,appimage -- --locked
+      - name: Collect
+        env:
+          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+          NAME: ${{ inputs.artifact_prefix }}-${{ needs.meta.outputs.label }}
+        run: |
+          mkdir dist-desktop
+          bundle="$DESKTOP_DIR/src-tauri/target/release/bundle"
+          debs=("$bundle"/deb/*.deb) images=("$bundle"/appimage/*.AppImage)
+          test "${#debs[@]} ${#images[@]}" = "1 1"
+          cp "${debs[0]}" "dist-desktop/$NAME-Linux-amd64.deb"
+          cp "${images[0]}" "dist-desktop/$NAME-Linux-x86_64.AppImage"
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-linux
+          path: dist-desktop/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Signing: the kit's code, the secrets
+  # ---------------------------------------------------------------------------
+
+  sign-macos:
+    name: Sign and notarize (macOS)
+    needs: [meta, build-macos]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out the kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-macos
+          path: ${{ runner.temp }}/unsigned
+      - name: Sign, notarize and package
+        env:
+          PRODUCT: ${{ inputs.product }}
+          NAME: ${{ inputs.artifact_prefix }}-${{ needs.meta.outputs.label }}
+          SIGNED: ${{ needs.meta.outputs.signed }}
+          APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_SIGN_IDENTITY: "${{ secrets.APPLE_SIGN_IDENTITY || 'Developer ID Application: Keith Bloemendaal (7J7BA9AK78)' }}"
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_NOTARY_PASSWORD: ${{ secrets.APPLE_NOTARY_PASSWORD }}
+        run: bash scripts/sign-macos.sh "$RUNNER_TEMP/unsigned/app.tar" dist-desktop
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-macos
+          path: dist-desktop/*
+          if-no-files-found: error
+
+  sign-windows:
+    name: Sign (Windows)
+    needs: [meta, build-windows]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: unsigned-windows
+          path: unsigned
+      - name: Name the installer
+        shell: bash
+        env:
+          NAME: ${{ inputs.artifact_prefix }}-${{ needs.meta.outputs.label }}
+          SIGNED: ${{ needs.meta.outputs.signed }}
+        run: |
+          mkdir dist-desktop
+          if [ "$SIGNED" = true ]; then kind=setup; else kind=unsigned-setup; fi
+          cp unsigned/setup.exe "dist-desktop/$NAME-Windows-x64-$kind.exe"
+      - name: Sign in to Azure
+        if: needs.meta.outputs.signed == 'true'
+        shell: pwsh
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        run: |
+          az login --service-principal -u "$env:AZURE_CLIENT_ID" -p "$env:AZURE_CLIENT_SECRET" --tenant "$env:AZURE_TENANT_ID" --allow-no-subscriptions --output none
+          if ($LASTEXITCODE -ne 0) { throw "Azure sign-in failed" }
+      - name: Sign with Azure Artifact Signing
+        if: needs.meta.outputs.signed == 'true'
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        env:
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+        with:
+          endpoint: https://eus.codesigning.azure.net/
+          trusted-signing-account-name: kodade-signing
+          certificate-profile-name: kodade-public-trust
+          files-folder: ${{ github.workspace }}\dist-desktop
+          files-folder-filter: '*-setup.exe'
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - id: upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-windows
+          path: dist-desktop/*
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # Checking the finished files: no secrets again
+  # ---------------------------------------------------------------------------
+
+  check:
+    name: Check (${{ matrix.platform }})
+    needs: [meta, build-linux, sign-macos, sign-windows]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: macos, os: macos-latest }
+          - { platform: windows, os: windows-latest }
+          - { platform: linux, os: ubuntu-latest }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out the kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: dist-desktop
+      - name: Check the installers
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+          SIGNED: ${{ needs.meta.outputs.signed }}
+        run: bash scripts/check-installers.sh dist-desktop described
+      - name: Compare with ${{ inputs.compare_with || 'nothing' }}
+        if: inputs.compare_with != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPARE_WITH: ${{ inputs.compare_with }}
+          PREFIX: ${{ inputs.artifact_prefix }}
+          PLATFORM: ${{ matrix.platform }}
+        run: bash scripts/compare-release.sh described
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: described-${{ matrix.platform }}
+          path: described/
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # Publishing: all of it or none
+  # ---------------------------------------------------------------------------
+
+  publish:
+    name: Publish
+    needs: [meta, build-linux, sign-macos, sign-windows, check]
+    if: needs.meta.outputs.tag != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Check out the kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          # The very uploads those jobs made, not whatever has their name.
+          artifact-ids: ${{ needs.sign-macos.outputs.artifact }},${{ needs.sign-windows.outputs.artifact }},${{ needs.build-linux.outputs.artifact }}
+          merge-multiple: true
+          path: dist-desktop
+      - name: Attach the installers to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          SHA: ${{ needs.meta.outputs.sha }}
+          PRODUCT: ${{ inputs.product }}
+          PREFIX: ${{ inputs.artifact_prefix }}
+          WAIT: ${{ inputs.wait_for_release }}
+          RELEASE_WORKFLOW: ${{ inputs.release_workflow }}
+        run: python3 scripts/publish.py dist-desktop

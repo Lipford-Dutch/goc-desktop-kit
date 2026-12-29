@@ -1,0 +1,31 @@
+# The release workflow, run on the example app: no secrets, no tag, nothing
+# published. It has no way to do either.
+name: Release dry run
+
+on:
+  pull_request:
+    paths:
+      - '.github/**'
+      - 'crates/**'
+      - 'example/**'
+      - 'scripts/**'
+  workflow_dispatch:
+
+concurrency:
+  group: dry-run-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    # Asked for by the publish job, which a run without a tag skips.
+    permissions:
+      contents: write
+      actions: read
+    uses: ./.github/workflows/release-desktop.yml
+    with:
+      product: GoC Example
+      artifact_prefix: GoC-Example
+      desktop_dir: example

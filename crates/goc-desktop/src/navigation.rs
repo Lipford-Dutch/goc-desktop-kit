@@ -1,0 +1,221 @@
+//! What the window may show, what may open in the browser, and what may be
+//! downloaded.
+
+use crate::origin::{canonical_http_origin, is_bundled_ui_url};
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+use url::Url;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NewWindow {
+    /// On the server in use: opens in the app's own window.
+    Here,
+    /// Another site: opens in the default browser, within [`OutsideOpens`].
+    Browser,
+    Refused,
+}
+
+/// Whether the window, or a frame in it, may go to `target`. Tauri asks for
+/// both and does not say which, so the rule is the same: the app's own page
+/// and the server in use. Everything else is refused, and nothing is opened
+/// anywhere, or a frame of another site would open a browser tab.
+pub fn may_navigate(target: &Url, active_origin: Option<&str>) -> bool {
+    is_bundled_ui_url(target) || on_server(target, active_origin)
+}
+
+/// What to do when a page asks for a new window, as a `target="_blank"` link
+/// does. The app has one window, so nothing ever opens a second one. Only
+/// plain web addresses reach the browser: never `mailto:`, `file:`, another
+/// scheme, or one with a user name or password.
+pub fn new_window(target: &Url, active_origin: Option<&str>) -> NewWindow {
+    if is_bundled_ui_url(target) || canonical_http_origin(target).is_none() {
+        NewWindow::Refused
+    } else if on_server(target, active_origin) {
+        NewWindow::Here
+    } else {
+        NewWindow::Browser
+    }
+}
+
+/// A file is saved only when it comes from the server in use.
+pub fn may_download(source: &Url, active_origin: Option<&str>) -> bool {
+    on_server(source, active_origin)
+}
+
+fn on_server(url: &Url, active_origin: Option<&str>) -> bool {
+    active_origin.is_some() && canonical_http_origin(url).as_deref() == active_origin
+}
+
+/// The least time between two outside opens from one server.
+const OUTSIDE_GAP: Duration = Duration::from_secs(2);
+/// The most outside opens from one server in any minute.
+const OUTSIDE_PER_MINUTE: usize = 5;
+const MINUTE: Duration = Duration::from_secs(60);
+
+/// The limit on opening outside addresses in the browser. Opening one is for a
+/// person's click on a link, but no platform tells the app whether a person
+/// clicked (wry 0.58 passes no user gesture), so it is bounded instead: only
+/// while the window is in front, and only so often for each server.
+#[derive(Default)]
+pub struct OutsideOpens {
+    opened: HashMap<String, VecDeque<Instant>>,
+    noted: HashMap<String, Instant>,
+}
+
+impl OutsideOpens {
+    /// Takes one outside open from `server`'s page at `now`, or says why not.
+    /// A refusal uses up nothing.
+    pub fn admit(&mut self, server: &str, focused: bool, now: Instant) -> Result<(), &'static str> {
+        if !focused {
+            return Err("the window was not in front");
+        }
+        let times = self.opened.entry(server.to_string()).or_default();
+        while times
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= MINUTE)
+        {
+            times.pop_front();
+        }
+        if times
+            .back()
+            .is_some_and(|t| now.duration_since(*t) < OUTSIDE_GAP)
+        {
+            return Err("another opened less than 2 seconds before");
+        }
+        if times.len() >= OUTSIDE_PER_MINUTE {
+            return Err("5 opened in the last minute");
+        }
+        times.push_back(now);
+        Ok(())
+    }
+
+    /// Whether a refusal from `server` gets a line in the log: one a minute,
+    /// so a page cannot fill the disk.
+    pub fn note_refusal(&mut self, server: &str, now: Instant) -> bool {
+        match self.noted.get(server) {
+            Some(at) if now.duration_since(*at) < MINUTE => false,
+            _ => {
+                self.noted.insert(server.to_string(), now);
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SERVER: &str = "https://app.example.org";
+
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn the_window_stays_on_the_launcher_and_the_server_in_use() {
+        for (target, allowed) in [
+            ("tauri://localhost/index.html?view=switcher", true),
+            ("http://tauri.localhost/index.html", true),
+            ("https://app.example.org/projects/42", true),
+            ("https://github.com/Lipford-Dutch", false),
+            ("http://app.example.org/", false),
+            ("https://app.example.org:8443/", false),
+            ("https://user:pass@app.example.org/", false),
+            ("https://app.example.org.evil.example/", false),
+            ("javascript:alert(1)", false),
+            ("file:///etc/passwd", false),
+            ("data:text/html,hi", false),
+            ("about:blank", false),
+        ] {
+            assert_eq!(
+                may_navigate(&url(target), Some(SERVER)),
+                allowed,
+                "{target}"
+            );
+        }
+        // With no server in use, only the launcher.
+        assert!(may_navigate(&url("tauri://localhost/index.html"), None));
+        assert!(!may_navigate(&url("http://127.0.0.1:4000/"), None));
+        // Another port of this machine is another server.
+        assert!(!may_navigate(
+            &url("http://127.0.0.1:4001/"),
+            Some("http://127.0.0.1:4000")
+        ));
+    }
+
+    #[test]
+    fn new_windows_open_here_or_in_the_browser_and_only_for_web_addresses() {
+        for (target, decision) in [
+            ("https://app.example.org/a?b=1", NewWindow::Here),
+            ("https://github.com/x", NewWindow::Browser),
+            ("HTTP://Example.com/", NewWindow::Browser),
+            ("https://app.example.org:8443/", NewWindow::Browser),
+            ("tauri://localhost/index.html", NewWindow::Refused),
+            ("http://tauri.localhost/index.html", NewWindow::Refused),
+            ("mailto:sam@example.com", NewWindow::Refused),
+            ("tel:+15555550100", NewWindow::Refused),
+            ("file:///etc/passwd", NewWindow::Refused),
+            ("data:text/html,hi", NewWindow::Refused),
+            ("blob:https://app.example.org/0b2d", NewWindow::Refused),
+            ("javascript:alert(1)", NewWindow::Refused),
+            ("vscode://file/etc/passwd", NewWindow::Refused),
+            ("ms-settings:privacy", NewWindow::Refused),
+            ("https://user@example.com/", NewWindow::Refused),
+            ("https://:pass@example.com/", NewWindow::Refused),
+        ] {
+            assert_eq!(new_window(&url(target), Some(SERVER)), decision, "{target}");
+        }
+        assert_eq!(new_window(&url(SERVER), None), NewWindow::Browser);
+    }
+
+    #[test]
+    fn downloads_come_only_from_the_server_in_use() {
+        assert!(may_download(
+            &url("https://app.example.org/b/1/booking.ics"),
+            Some(SERVER)
+        ));
+        for refused in [
+            "https://evil.example/report.pdf",
+            "http://app.example.org/report.pdf",
+            "https://user:pw@app.example.org/x",
+            "blob:https://app.example.org/1234",
+            "data:text/plain,hi",
+        ] {
+            assert!(!may_download(&url(refused), Some(SERVER)), "{refused}");
+        }
+        assert!(!may_download(&url(SERVER), None));
+    }
+
+    #[test]
+    fn outside_opens_are_limited_for_each_server() {
+        let mut opens = OutsideOpens::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+
+        // Only in front, and a refusal uses up nothing.
+        assert!(opens.admit(SERVER, false, start).is_err());
+        assert!(opens.admit(SERVER, true, start).is_ok());
+        assert!(opens.admit(SERVER, true, at(1999)).is_err());
+        for n in 1..5 {
+            assert!(opens.admit(SERVER, true, at(n * 2000)).is_ok(), "open {n}");
+        }
+        // The sixth in a minute waits; another server has its own allowance.
+        assert!(opens.admit(SERVER, true, at(20_000)).is_err());
+        assert!(opens
+            .admit("http://127.0.0.1:4000", true, at(20_000))
+            .is_ok());
+        assert!(opens.admit(SERVER, true, at(60_000)).is_ok());
+        assert!(opens.admit(SERVER, true, at(61_999)).is_err());
+    }
+
+    #[test]
+    fn a_refusal_is_written_down_once_a_minute_for_each_server() {
+        let mut opens = OutsideOpens::default();
+        let start = Instant::now();
+        assert!(opens.note_refusal(SERVER, start));
+        assert!(!opens.note_refusal(SERVER, start + Duration::from_secs(59)));
+        assert!(opens.note_refusal("http://127.0.0.1:4000", start));
+        assert!(opens.note_refusal(SERVER, start + MINUTE));
+    }
+}

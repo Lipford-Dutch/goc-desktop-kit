@@ -21,6 +21,17 @@ command that starts its server.
 
 Being built. No app uses it yet.
 
+## Documentation
+
+- [docs/SHELL.md](docs/SHELL.md): the crate, and what an app gives it.
+- [docs/RELEASE.md](docs/RELEASE.md): the workflow, what an app calls it with, and what it guarantees.
+
+## Checking the repository
+
+```sh
+bash scripts/accept.sh
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).

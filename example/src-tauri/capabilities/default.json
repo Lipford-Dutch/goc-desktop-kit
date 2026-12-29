@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The bundled launcher only. No \"remote\" entry: server pages never get desktop commands.",
+  "windows": ["main"],
+  "permissions": ["core:default", "goc-desktop:default"],
+  "local": true
+}

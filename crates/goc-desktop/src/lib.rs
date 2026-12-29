@@ -1,0 +1,41 @@
+//! The desktop shell shared by the Lipford-Dutch apps.
+//!
+//! An app gives [`run`] its [`Shell`]: its name and look, where its files are,
+//! and how its bundled server starts and stops. The shell does the rest: one
+//! window, the list of saved servers, the launcher page, and the rules for
+//! which addresses the window may show.
+//!
+//! The app's `tauri.conf.json` keeps its identifier, icons and window, with
+//! `"create": false` on a window labelled `main`, `"withGlobalTauri": true`
+//! and no `frontendDist`. Its capability grants `core:default` and
+//! `goc-desktop:default` to local pages only.
+
+mod app;
+mod files;
+mod launcher;
+mod navigation;
+mod origin;
+mod server;
+mod store;
+
+pub use files::{create_private_dir, random_hex, write_private};
+pub use launcher::Look;
+pub use origin::HttpPolicy;
+pub use server::{Launch, LocalServer, PortFile, StartContext, StopMethod};
+
+/// Everything the shell needs to know about an app.
+pub struct Shell {
+    pub look: Look,
+    pub http: HttpPolicy,
+    pub port_file: PortFile,
+    /// In the data folder; it may be in a folder of its own there.
+    pub log_file: &'static str,
+    pub server: Box<dyn LocalServer>,
+    /// For what only this app has: plugins and commands of its own.
+    pub extend: fn(tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry>,
+}
+
+/// Runs the app until it quits. `context` is `tauri::generate_context!()`.
+pub fn run(context: tauri::Context<tauri::Wry>, shell: Shell) -> tauri::Result<()> {
+    app::run(context, shell)
+}

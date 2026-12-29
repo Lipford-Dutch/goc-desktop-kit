@@ -1,0 +1,332 @@
+//! Server addresses: which ones may be saved, and how they are written.
+
+use url::{Host, Url};
+
+/// Which servers an app may reach over plain `http://`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpPolicy {
+    /// `localhost` and `127.0.0.1` only.
+    ThisComputer,
+    /// Also private networks (RFC 1918, RFC 4193) and Tailscale
+    /// (`100.64.0.0/10`, `*.ts.net`). The launcher asks the person to confirm
+    /// that the connection is not encrypted.
+    PrivateNetworks,
+}
+
+impl HttpPolicy {
+    fn allows(self, host: &Host<&str>) -> bool {
+        let private = self == Self::PrivateNetworks;
+        match host {
+            Host::Domain("localhost") => true,
+            Host::Domain(name) => {
+                private
+                    && name
+                        .strip_suffix(".ts.net")
+                        .is_some_and(|n| !n.is_empty() && !n.starts_with('.') && !n.ends_with('.'))
+            }
+            Host::Ipv4(ip) if !private => ip.octets() == [127, 0, 0, 1],
+            Host::Ipv4(ip) => {
+                let [a, b, ..] = ip.octets();
+                ip.is_loopback() || ip.is_private() || (a == 100 && b & 0b1100_0000 == 64)
+            }
+            Host::Ipv6(ip) => private && (ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00),
+        }
+    }
+
+    fn refusal(self) -> &'static str {
+        match self {
+            Self::ThisComputer => {
+                "Remote servers must use https:// (http:// is only allowed for localhost or 127.0.0.1)."
+            }
+            Self::PrivateNetworks => {
+                "Public servers must use https:// (http:// is only allowed for localhost, private networks and Tailscale)."
+            }
+        }
+    }
+}
+
+/// Checks a server address a person typed or a file held, and returns it as
+/// `scheme://host[:port]`.
+///
+/// - `https://`, or `http://` where `policy` allows it.
+/// - The origin only: no user name, password, path, query or fragment.
+/// - Written plainly: nothing the URL parser would tidy away (`/admin/..`,
+///   backslashes, control characters, `%65xample.org`, `127.1`). Upper case,
+///   international names and bracketed IPv6 addresses are plain enough.
+/// - Never `tauri.localhost`, which is the app's own page.
+pub fn validate_and_normalize_origin(raw: &str, policy: HttpPolicy) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Enter a server address starting with https://.".into());
+    }
+    let parsed = Url::parse(trimmed)
+        .map_err(|_| "Enter a full server address starting with https://.".to_string())?;
+
+    let scheme = parsed.scheme();
+    if scheme != "https" && scheme != "http" {
+        return Err(policy.refusal().into());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(
+            "Do not include a username or password in the server address. Sign in on the server's own page instead."
+                .into(),
+        );
+    }
+    let host = parsed
+        .host()
+        .ok_or("The server address must include a hostname.")?;
+    let host_str = parsed.host_str().unwrap_or_default();
+    if host_str.trim_end_matches('.') == "tauri.localhost" {
+        return Err("This hostname is reserved for the desktop app.".into());
+    }
+    if scheme == "http" && !policy.allows(&host) {
+        return Err(policy.refusal().into());
+    }
+    if !matches!(parsed.path(), "" | "/") || parsed.query().is_some() || parsed.fragment().is_some()
+    {
+        return Err("Enter the server address only, without a path or anything after it.".into());
+    }
+
+    // The checks above read what the parser made of the address; this one
+    // reads it as typed, since the parser folds away dot segments, control
+    // characters and empty credentials, and takes a backslash for a slash.
+    let typed = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.strip_suffix('/').unwrap_or(rest))
+        .unwrap_or_default();
+    if typed.is_empty()
+        || typed.contains(['/', '\\', '@'])
+        || trimmed.contains(char::is_control)
+        || disguised_host(typed, &host)
+    {
+        return Err("Enter the server address only, written out in full.".into());
+    }
+
+    Ok(join_origin(scheme, host_str, parsed.port()))
+}
+
+/// Whether the parser read `host` out of another spelling of it. `typed` is
+/// `host[:port]` as the person wrote it.
+fn disguised_host(typed: &str, host: &Host<&str>) -> bool {
+    let typed_host = typed.split(':').next().unwrap_or_default();
+    match host {
+        // The parser also takes 127.1, 0x7f000001 and 2130706433.
+        Host::Ipv4(ip) => typed_host != ip.to_string(),
+        // Only upper case may differ, except in an international name, which
+        // the parser turns into its xn-- form. One with no such label was a
+        // plain name in look-alike characters.
+        Host::Domain(name) if typed_host.is_ascii() => !typed_host.eq_ignore_ascii_case(name),
+        Host::Domain(name) => {
+            typed_host.contains('%') || !name.split('.').any(|label| label.starts_with("xn--"))
+        }
+        Host::Ipv6(_) => false,
+    }
+}
+
+fn join_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    }
+}
+
+/// The `scheme://host[:port]` of an http(s) address without a user name or
+/// password; `None` for anything else.
+pub fn canonical_http_origin(url: &Url) -> Option<String> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    Some(join_origin(url.scheme(), url.host_str()?, url.port()))
+}
+
+/// Whether `url` is the app's own bundled page, which never has a port or
+/// credentials.
+pub fn is_bundled_ui_url(url: &Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "tauri" => url.host_str() == Some("localhost"),
+        "http" | "https" => url.host_str() == Some("tauri.localhost"),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use HttpPolicy::{PrivateNetworks, ThisComputer};
+
+    fn check(raw: &str) -> Result<String, String> {
+        validate_and_normalize_origin(raw, ThisComputer)
+    }
+
+    #[test]
+    fn plain_addresses_are_accepted_and_normalized() {
+        for (input, origin) in [
+            ("https://app.example.org", "https://app.example.org"),
+            ("  HTTPS://App.Example.ORG/  ", "https://app.example.org"),
+            ("https://app.example.org:443/", "https://app.example.org"),
+            (
+                "https://app.example.org:8443/",
+                "https://app.example.org:8443",
+            ),
+            ("https://app.example.org.", "https://app.example.org."),
+            ("http://localhost:3000/", "http://localhost:3000"),
+            ("http://LOCALHOST:80", "http://localhost"),
+            ("http://127.0.0.1:3000", "http://127.0.0.1:3000"),
+            ("https://192.168.1.50", "https://192.168.1.50"),
+            (
+                "https://BÜCHER.example:8443",
+                "https://xn--bcher-kva.example:8443",
+            ),
+            (
+                "https://xn--bcher-kva.example",
+                "https://xn--bcher-kva.example",
+            ),
+            ("https://[2001:DB8::1]:8443/", "https://[2001:db8::1]:8443"),
+        ] {
+            assert_eq!(check(input).as_deref(), Ok(origin), "{input}");
+        }
+    }
+
+    #[test]
+    fn unsafe_or_incomplete_addresses_are_refused_by_both_policies() {
+        for input in [
+            "",
+            "   ",
+            "app.example.org",
+            "http://app.example.org",
+            "http://8.8.8.8",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "ftp://app.example.org",
+            "tauri://localhost",
+            "https://user:pass@app.example.org",
+            "https://user@app.example.org",
+            "https://@app.example.org",
+            "https://app.example.org/projects",
+            "https://app.example.org/?next=/admin",
+            "https://app.example.org/#section",
+            "http://localhost:3000/projects",
+            "http://127.0.0.1:3000?a=1",
+            // The app's own page.
+            "https://tauri.localhost",
+            "http://tauri.localhost",
+            "https://TAURI.localhost./",
+            "https://tauri.localhost:8443",
+            // Spellings the URL parser tidies into a bare origin.
+            "https://app.example.org/admin/..",
+            "https://app.example.org/.",
+            "https:/app.example.org",
+            "https:app.example.org",
+            "https:///app.example.org",
+            "https:\\\\app.example.org",
+            "https://app.example.org\\",
+            "https://app\n.example.org",
+            "https://app.\texample.org",
+        ] {
+            for policy in [ThisComputer, PrivateNetworks] {
+                assert!(
+                    validate_and_normalize_origin(input, policy).is_err(),
+                    "{input:?} was accepted by {policy:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn disguised_hosts_are_refused_over_http_and_https() {
+        for host in [
+            "127.1",
+            "127.0.1:8443",
+            "0x7f000001",
+            "0x7f.0.0.1",
+            "0177.0.0.1",
+            "2130706433",
+            "127.0.0.1.",
+            "%31%32%37.0.0.1",
+            "１２７.0.0.1",
+            "%6cocalhost",
+            "ｌocalhost",
+            "%61pp.example.org",
+            "app%2Eexample.org",
+            "ａpp.example.org",
+            "ap\u{ad}p.example.org",
+        ] {
+            for scheme in ["http", "https"] {
+                for policy in [ThisComputer, PrivateNetworks] {
+                    let input = format!("{scheme}://{host}");
+                    assert!(
+                        validate_and_normalize_origin(&input, policy).is_err(),
+                        "{input} was accepted by {policy:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn private_http_needs_the_wider_policy() {
+        for input in [
+            "http://127.0.0.2",
+            "http://[::1]:3000",
+            "http://10.1.2.3",
+            "http://172.16.0.1",
+            "http://192.168.1.50:3000",
+            "http://100.64.0.1",
+            "http://100.127.255.254",
+            "http://[fd00::1]",
+            "http://box.tail1234.ts.net",
+        ] {
+            assert!(check(input).is_err(), "{input}");
+            assert_eq!(
+                validate_and_normalize_origin(input, PrivateNetworks).as_deref(),
+                Ok(input)
+            );
+        }
+        for input in [
+            "http://172.32.0.1",
+            "http://192.169.0.1",
+            "http://100.63.0.1",
+            "http://100.128.0.1",
+            "http://169.254.169.254",
+            "http://[2001:db8::1]",
+            "http://ts.net",
+            "http://.ts.net",
+            "http://box.ts.net.evil.example",
+            "http://evilts.net",
+        ] {
+            assert!(
+                validate_and_normalize_origin(input, PrivateNetworks).is_err(),
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_bundled_page_has_no_port_or_credentials() {
+        for (url, bundled) in [
+            ("tauri://localhost/index.html", true),
+            ("http://tauri.localhost/index.html", true),
+            ("https://tauri.localhost/index.html", true),
+            ("http://tauri.localhost:8080/index.html", false),
+            ("http://user@tauri.localhost/", false),
+            ("http://user:pw@tauri.localhost/", false),
+            ("tauri://localhost:1/", false),
+            ("https://localhost/", false),
+            ("https://tauri.localhost.evil.example/", false),
+            ("about:blank", false),
+        ] {
+            assert_eq!(
+                is_bundled_ui_url(&Url::parse(url).unwrap()),
+                bundled,
+                "{url}"
+            );
+        }
+    }
+}

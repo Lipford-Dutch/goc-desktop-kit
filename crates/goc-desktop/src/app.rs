@@ -1,0 +1,965 @@
+//! The window, the menu, and moving between servers.
+
+use crate::files::system_program;
+use crate::launcher::Launcher;
+use crate::navigation::{may_download, may_navigate, new_window, NewWindow, OutsideOpens};
+use crate::origin::{canonical_http_origin, is_bundled_ui_url, HttpPolicy};
+use crate::server::{
+    http_status, local_origin, Lifecycle, LocalServer, PortFile, ServerProcess, StartContext,
+};
+use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store, FILE_NAME};
+use crate::Shell;
+use serde::Serialize;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread;
+use std::time::{Duration, Instant};
+use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
+use tauri::webview::{DownloadEvent, NewWindowResponse};
+use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, Wry};
+use url::Url;
+
+const MAIN: &str = "main";
+const MENU_SWITCH: &str = "goc_switch_server";
+const MENU_RELOAD: &str = "goc_reload";
+const MENU_QUIT: &str = "goc_quit";
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Phase {
+    /// Nothing is being opened: the launcher shows the list.
+    Idle,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+/// What can change while the app runs.
+struct Runtime {
+    servers: SavedServers,
+    phase: Phase,
+    /// What is happening, or what went wrong.
+    message: String,
+    /// The one server the window may show.
+    active_origin: Option<String>,
+    /// The bundled server, from the moment it is started.
+    local: Option<Arc<ServerProcess>>,
+    /// Its port, once it has answered.
+    local_port: Option<u16>,
+    /// Goes up with every switch; work for an earlier one gives up.
+    generation: u64,
+    /// The window was sent to a server, not to the launcher.
+    showing_server: bool,
+    /// The page the window was on when the local server stopped by itself.
+    resume: Option<Url>,
+}
+
+/// What the app is, fixed from the start.
+struct Fixed {
+    name: &'static str,
+    http: HttpPolicy,
+    port_file: PortFile,
+    server: Box<dyn LocalServer>,
+    resource_dir: PathBuf,
+    /// Where Tauri serves the launcher on this system.
+    launcher: Url,
+}
+
+#[derive(Clone)]
+struct AppState {
+    fixed: Arc<Fixed>,
+    life: Arc<Lifecycle>,
+    runtime: Arc<Mutex<Runtime>>,
+    outside: Arc<Mutex<OutsideOpens>>,
+    focused: Arc<AtomicBool>,
+    quitting: Arc<AtomicBool>,
+}
+
+/// What the launcher page draws itself from.
+#[derive(Serialize)]
+struct Snapshot {
+    phase: Phase,
+    message: String,
+    profiles: Vec<ServerProfile>,
+    rejected_profiles: Vec<RemoteRecord>,
+    choice_pending: bool,
+    active_profile: ServerProfile,
+    can_return: bool,
+    local_running: bool,
+    notice: Option<String>,
+    /// Whether to ask before saving an http address of a private network.
+    private_http: bool,
+}
+
+impl Runtime {
+    /// Gives up on what is being opened. A server that has not answered yet is
+    /// stopped; one that is ready keeps running.
+    fn cancel_pending(&mut self, life: &Arc<Lifecycle>) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.local_port.is_none() {
+            self.stop_local(life);
+        }
+        if self.phase == Phase::Connecting {
+            self.phase = Phase::Idle;
+        }
+    }
+
+    fn stop_local(&mut self, life: &Arc<Lifecycle>) {
+        self.local_port = None;
+        if let Some(server) = self.local.take() {
+            life.stop_in_background(server);
+        }
+    }
+
+    fn snapshot(&self, http: HttpPolicy) -> Snapshot {
+        let store = self.servers.get();
+        Snapshot {
+            phase: self.phase,
+            message: self.message.clone(),
+            profiles: store.profiles(),
+            rejected_profiles: store.rejected_profiles.clone(),
+            choice_pending: store.choice_pending,
+            active_profile: store.active(),
+            can_return: self.active_origin.is_some(),
+            local_running: self.local_port.is_some(),
+            notice: self.servers.notice.clone(),
+            private_http: http == HttpPolicy::PrivateNetworks,
+        }
+    }
+}
+
+impl AppState {
+    fn runtime(&self) -> MutexGuard<'_, Runtime> {
+        self.runtime.lock().expect("runtime mutex poisoned")
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        self.runtime().snapshot(self.fixed.http)
+    }
+
+    fn active_origin(&self) -> Option<String> {
+        self.runtime().active_origin.clone()
+    }
+
+    /// The runtime, if `generation` is still the current switch.
+    fn current(&self, generation: u64) -> Result<MutexGuard<'_, Runtime>, String> {
+        let rt = self.runtime();
+        if rt.generation == generation {
+            Ok(rt)
+        } else {
+            Err("Cancelled.".into())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The window
+// ---------------------------------------------------------------------------
+
+fn main_window(handle: &AppHandle) -> Option<WebviewWindow> {
+    handle.get_webview_window(MAIN)
+}
+
+fn focus_window(handle: &AppHandle) {
+    if let Some(win) = main_window(handle) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn update_title(handle: &AppHandle, state: &AppState, profile: &ServerProfile) {
+    if let Some(win) = main_window(handle) {
+        let name = state.fixed.name;
+        let _ = win.set_title(&match profile.mode {
+            ServerMode::Local => name.to_string(),
+            ServerMode::Remote => format!("{name} — {}", profile.name),
+        });
+    }
+}
+
+fn show_server(handle: &AppHandle, state: &AppState, url: &Url) {
+    state.runtime().showing_server = true;
+    if let Some(win) = main_window(handle) {
+        let _ = win.navigate(url.clone());
+    }
+}
+
+/// Shows the launcher as things are now. It reads the state when it loads, and
+/// is told of a change when it is already there.
+fn show_launcher(handle: &AppHandle, state: &AppState) {
+    let Some(win) = main_window(handle) else {
+        return;
+    };
+    let (there, snapshot) = {
+        let mut rt = state.runtime();
+        let there = !std::mem::take(&mut rt.showing_server);
+        (there, rt.snapshot(state.fixed.http))
+    };
+    if there && win.url().is_ok_and(|u| is_bundled_ui_url(&u)) {
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            let _ = win.eval(format!(
+                "window.__desktopState && window.__desktopState({json});"
+            ));
+        }
+    } else {
+        let _ = win.navigate(state.fixed.launcher.clone());
+    }
+}
+
+/// Opens an address in the default browser. It is one argument to the opener,
+/// never part of a shell command.
+fn open_in_browser(url: &Url) {
+    #[cfg(target_os = "macos")]
+    let command = system_program("open").map(Command::new);
+    #[cfg(target_os = "linux")]
+    let command = system_program("xdg-open").map(Command::new);
+    #[cfg(windows)]
+    let command = system_program("rundll32").map(|program| {
+        let mut command = Command::new(program);
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    });
+    if let Some(mut command) = command {
+        spawn_and_forget(command.arg(url.as_str()));
+    }
+}
+
+/// Shows a downloaded file in its folder.
+fn reveal(path: &Path) {
+    #[cfg(target_os = "macos")]
+    if let Some(open) = system_program("open") {
+        spawn_and_forget(Command::new(open).arg("-R").arg(path));
+    }
+    #[cfg(target_os = "linux")]
+    if let (Some(dir), Some(open)) = (path.parent(), system_program("xdg-open")) {
+        spawn_and_forget(Command::new(open).arg(dir));
+    }
+    #[cfg(windows)]
+    if let Some(explorer) = system_program("explorer") {
+        let mut select = std::ffi::OsString::from("/select,");
+        select.push(path.as_os_str());
+        spawn_and_forget(Command::new(explorer).arg(select));
+    }
+}
+
+fn spawn_and_forget(command: &mut Command) {
+    if let Ok(mut child) = command.spawn() {
+        thread::spawn(move || child.wait());
+    }
+}
+
+/// Opens an outside address a page asked for, within [`OutsideOpens`].
+fn open_outside(state: &AppState, url: &Url) {
+    let server = state.active_origin().unwrap_or_default();
+    let now = Instant::now();
+    let mut opens = state.outside.lock().unwrap();
+    match opens.admit(&server, state.focused.load(Ordering::SeqCst), now) {
+        Ok(()) => open_in_browser(url),
+        Err(why) => {
+            if opens.note_refusal(&server, now) {
+                state.life.log.line(&format!(
+                    "did not open {} in the browser: {why}. Others refused in the next minute are not written here",
+                    canonical_http_origin(url).unwrap_or_default()
+                ));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Moving between servers
+// ---------------------------------------------------------------------------
+
+/// Opens `target`: the bundled server, started if it has to be, or a remote
+/// one that answers. The window shows the launcher until then.
+fn activate(handle: &AppHandle, state: &AppState, target: ServerProfile) {
+    update_title(handle, state, &target);
+    let (generation, running_port) = {
+        let mut rt = state.runtime();
+        rt.cancel_pending(&state.life);
+        if target.mode == ServerMode::Remote {
+            rt.stop_local(&state.life);
+        }
+        rt.active_origin = None;
+        rt.phase = Phase::Connecting;
+        rt.message = match &target.url {
+            Some(url) => format!("Connecting to {url}…"),
+            None => format!("Starting {}…", state.fixed.name),
+        };
+        (rt.generation, rt.local_port)
+    };
+    show_launcher(handle, state);
+
+    let (handle, state) = (handle.clone(), state.clone());
+    thread::spawn(move || {
+        // Slow work, so without the lock: the navigation rule needs it too.
+        let result = match &target.url {
+            Some(origin) => probe_remote(origin)
+                .map(|()| (origin.clone(), "/".to_string()))
+                .map_err(|why| {
+                    format!(
+                        "Could not reach {}. {why} Check your connection and retry, or switch servers.",
+                        target.name
+                    )
+                }),
+            None => match running_port.filter(|port| is_ready(&state, *port)) {
+                Some(port) => Ok((local_origin(port), "/".to_string())),
+                None => start_local(&handle, &state, generation),
+            },
+        };
+        let app = handle.clone();
+        // On the main thread, so it cannot cross with the menu or a command.
+        let _ = handle.run_on_main_thread(move || finish(&app, &state, generation, result));
+    });
+}
+
+fn finish(
+    handle: &AppHandle,
+    state: &AppState,
+    generation: u64,
+    result: Result<(String, String), String>,
+) {
+    let opened = {
+        let Ok(mut rt) = state.current(generation) else {
+            return;
+        };
+        let ended = rt.local.as_ref().is_some_and(|s| s.ended().is_some());
+        match result {
+            Ok((origin, path)) if !ended => {
+                rt.phase = Phase::Connected;
+                rt.message = String::new();
+                rt.active_origin = Some(origin.clone());
+                let resume = rt
+                    .resume
+                    .take()
+                    .filter(|url| canonical_http_origin(url).as_deref() == Some(&origin));
+                resume.or_else(|| Url::parse(&format!("{origin}{path}")).ok())
+            }
+            other => {
+                rt.stop_local(&state.life);
+                rt.phase = Phase::Failed;
+                rt.message = other
+                    .err()
+                    .unwrap_or_else(|| stopped_message(state.fixed.name));
+                None
+            }
+        }
+    };
+    match opened {
+        Some(url) => show_server(handle, state, &url),
+        None => show_launcher(handle, state),
+    }
+}
+
+fn stopped_message(name: &str) -> String {
+    format!("{name}'s local server stopped. Start it again?")
+}
+
+fn is_ready(state: &AppState, port: u16) -> bool {
+    let server = &state.fixed.server;
+    http_status(port, server.health_path()).is_some_and(|status| server.is_healthy(status))
+}
+
+/// Starts the bundled server and waits until it answers. Returns its origin
+/// and the path to open first.
+fn start_local(
+    handle: &AppHandle,
+    state: &AppState,
+    generation: u64,
+) -> Result<(String, String), String> {
+    let name = state.fixed.name;
+    let method = state.fixed.server.stop_method();
+    let see_log = format!("See {}.", state.life.log.path().display());
+
+    // Never beside a server that is still stopping, or one a crash left.
+    state.current(generation)?.stop_local(&state.life);
+    if !state
+        .life
+        .wait_idle(method.timeout() + Duration::from_secs(6))
+    {
+        return Err("The previous local server is still stopping. Try again.".into());
+    }
+    state.life.prepare_folders()?;
+    state.life.stop_leftover(method);
+    let port = state
+        .fixed
+        .port_file
+        .choose(&state.life.config_dir, &state.life.data_dir)?;
+    let launch = state.fixed.server.launch(&StartContext {
+        resource_dir: &state.fixed.resource_dir,
+        data_dir: &state.life.data_dir,
+        port,
+    })?;
+
+    let server = {
+        // Under the lock, so a switch always finds a started server to stop.
+        let mut rt = state.current(generation)?;
+        let server = ServerProcess::start(launch.command, method, &state.life.log)?;
+        rt.local = Some(Arc::clone(&server));
+        server
+    };
+    let (app, watched) = (handle.clone(), state.clone());
+    server.watch(move |server, how| {
+        let server = Arc::clone(server);
+        let to = app.clone();
+        let _ = app.run_on_main_thread(move || local_ended(&to, &watched, &server, &how));
+    });
+    state.life.record(&server);
+
+    let deadline = Instant::now() + START_TIMEOUT;
+    while Instant::now() < deadline {
+        drop(state.current(generation)?);
+        if let Some(how) = server.ended() {
+            return Err(format!("{name} stopped while starting ({how}). {see_log}"));
+        }
+        if is_ready(state, port) {
+            state.current(generation)?.local_port = Some(port);
+            return Ok((local_origin(port), launch.open_path));
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+    Err(format!(
+        "{name} did not start within {} seconds. {see_log}",
+        START_TIMEOUT.as_secs()
+    ))
+}
+
+/// Runs on the main thread when a bundled server ends. Only one the window was
+/// using, and nobody asked to stop, is news: a stop the app asks for takes it
+/// out of the runtime first, and a start reports its own.
+fn local_ended(handle: &AppHandle, state: &AppState, server: &Arc<ServerProcess>, how: &str) {
+    {
+        let mut rt = state.runtime();
+        let current = rt.local.as_ref().is_some_and(|s| Arc::ptr_eq(s, server));
+        if !current || rt.phase != Phase::Connected || state.quitting.load(Ordering::SeqCst) {
+            return;
+        }
+        state
+            .life
+            .log
+            .line(&format!("the local server stopped by itself ({how})"));
+        rt.resume = main_window(handle)
+            .and_then(|win| win.url().ok())
+            .filter(|url| !is_bundled_ui_url(url));
+        rt.local = None;
+        rt.local_port = None;
+        rt.active_origin = None;
+        rt.generation = rt.generation.wrapping_add(1);
+        rt.phase = Phase::Failed;
+        rt.message = stopped_message(state.fixed.name);
+    }
+    state.life.forget();
+    show_launcher(handle, state);
+}
+
+/// Checks that a remote server answers before the window goes there, so one
+/// that does not shows the launcher's own error, not a blank browser page.
+fn probe_remote(origin: &str) -> Result<(), String> {
+    let url = Url::parse(origin).map_err(|e| format!("The address is not valid: {e}."))?;
+    let host = url.host_str().ok_or("The address has no hostname.")?;
+    let port = url
+        .port_or_known_default()
+        .ok_or("The address has no port.")?;
+
+    // The parser keeps IPv6 addresses in brackets; the lookup wants them bare.
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let addresses = (bare, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Could not look up {host}: {e}."))?;
+    let mut last = format!("No network address was found for {host}.");
+    let mut connected = None;
+    for address in addresses {
+        match TcpStream::connect_timeout(&address, Duration::from_secs(5)) {
+            Ok(stream) => {
+                connected = Some(stream);
+                break;
+            }
+            Err(e) => last = format!("{e}."),
+        }
+    }
+    let mut stream = connected.ok_or(last)?;
+
+    // Over http, make sure a web server answers. Over https the window does
+    // the handshake; a connection is enough to tell offline from online.
+    if url.scheme() == "http" {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let authority = &origin["http://".len()..];
+        let request = format!("GET / HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
+        stream
+            .write_all(request.as_bytes())
+            .map_err(|e| format!("The request failed: {e}."))?;
+        let mut head = Vec::new();
+        stream
+            .take(5)
+            .read_to_end(&mut head)
+            .map_err(|e| format!("It did not answer in time: {e}."))?;
+        if head != b"HTTP/" {
+            return Err("It did not answer as a web server.".into());
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Commands for the launcher page
+// ---------------------------------------------------------------------------
+
+#[tauri::command]
+fn get_state(state: State<'_, AppState>) -> Snapshot {
+    state.runtime().showing_server = false;
+    state.snapshot()
+}
+
+#[tauri::command]
+fn connect(handle: AppHandle, state: State<'_, AppState>, id: String) -> Result<Snapshot, String> {
+    let target = state.runtime().servers.edit(|s, _| s.select(&id))?;
+    activate(&handle, &state, target);
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+fn retry(handle: AppHandle, state: State<'_, AppState>) -> Snapshot {
+    let target = state.runtime().servers.get().active();
+    activate(&handle, &state, target);
+    state.snapshot()
+}
+
+#[tauri::command]
+fn add_server(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+    url: String,
+    connect: bool,
+) -> Result<Snapshot, String> {
+    let target = state.runtime().servers.edit(|s: &mut Store, policy| {
+        let id = s.add(&name, &url, policy)?;
+        connect.then(|| s.select(&id)).transpose()
+    })?;
+    if let Some(target) = target {
+        activate(&handle, &state, target);
+    }
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+fn update_server(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    name: String,
+    url: String,
+) -> Result<Snapshot, String> {
+    let active = {
+        let mut rt = state.runtime();
+        let moved = rt
+            .servers
+            .edit(|s, policy| s.update(&id, &name, &url, policy))?;
+        let active = rt.servers.get().active();
+        if moved && active.id == id {
+            // The old address is no longer trusted; connecting checks the new.
+            rt.cancel_pending(&state.life);
+            rt.active_origin = None;
+            rt.phase = Phase::Idle;
+        }
+        active
+    };
+    update_title(&handle, &state, &active);
+    Ok(state.snapshot())
+}
+
+#[tauri::command]
+fn remove_server(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Snapshot, String> {
+    let active = {
+        let mut rt = state.runtime();
+        if rt.servers.edit(|s, _| s.remove(&id))? {
+            rt.cancel_pending(&state.life);
+            rt.active_origin = None;
+            rt.phase = Phase::Idle;
+        }
+        rt.servers.get().active()
+    };
+    update_title(&handle, &state, &active);
+    Ok(state.snapshot())
+}
+
+/// The person asked for the list: whatever is still being opened would take
+/// the window away from it, so it is given up.
+#[tauri::command]
+fn open_switcher(state: State<'_, AppState>) -> Snapshot {
+    state.runtime().cancel_pending(&state.life);
+    state.snapshot()
+}
+
+#[tauri::command]
+fn return_to_active(handle: AppHandle, state: State<'_, AppState>) {
+    match state
+        .active_origin()
+        .and_then(|origin| Url::parse(&origin).ok())
+    {
+        Some(url) => show_server(&handle, &state, &url),
+        None => show_launcher(&handle, &state),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The menu
+// ---------------------------------------------------------------------------
+
+fn build_menu(handle: &AppHandle, name: &str) -> tauri::Result<Menu<Wry>> {
+    let switch = MenuItemBuilder::with_id(MENU_SWITCH, "Switch Server / Workspace…")
+        .accelerator("CmdOrCtrl+Shift+S")
+        .build(handle)?;
+    let reload = MenuItemBuilder::with_id(MENU_RELOAD, "Reload")
+        .accelerator("CmdOrCtrl+R")
+        .build(handle)?;
+    // The app's own Quit: the system's ends a Mac app at once, before its
+    // server has stopped.
+    let label = if cfg!(target_os = "macos") {
+        format!("Quit {name}")
+    } else {
+        "Quit".into()
+    };
+    let quit = MenuItemBuilder::with_id(MENU_QUIT, label)
+        .accelerator("CmdOrCtrl+Q")
+        .build(handle)?;
+    let edit = SubmenuBuilder::new(handle, "Edit")
+        .undo()
+        .redo()
+        .separator()
+        .cut()
+        .copy()
+        .paste()
+        .select_all()
+        .build()?;
+    let workspace = SubmenuBuilder::new(handle, "Workspace")
+        .item(&switch)
+        .item(&reload)
+        .separator();
+
+    if cfg!(target_os = "macos") {
+        let app = SubmenuBuilder::new(handle, name)
+            .about(None)
+            .separator()
+            .services()
+            .separator()
+            .hide()
+            .hide_others()
+            .show_all()
+            .separator()
+            .item(&quit)
+            .build()?;
+        let window = SubmenuBuilder::new(handle, "Window")
+            .minimize()
+            .maximize()
+            .build()?;
+        MenuBuilder::new(handle)
+            .items(&[&app, &workspace.close_window().build()?, &edit, &window])
+            .build()
+    } else {
+        MenuBuilder::new(handle)
+            .items(&[&workspace.item(&quit).build()?, &edit])
+            .build()
+    }
+}
+
+fn on_menu(handle: &AppHandle, state: &AppState, id: &str) {
+    match id {
+        MENU_SWITCH => {
+            {
+                let mut rt = state.runtime();
+                rt.cancel_pending(&state.life);
+                rt.showing_server = false;
+            }
+            let mut url = state.fixed.launcher.clone();
+            url.set_query(Some("view=switcher"));
+            if let Some(win) = main_window(handle) {
+                let _ = win.navigate(url);
+            }
+        }
+        MENU_RELOAD => {
+            if let Some(win) = main_window(handle) {
+                let _ = win.eval("window.location.reload();");
+            }
+        }
+        MENU_QUIT => quit(handle, state),
+        _ => {}
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Quitting
+// ---------------------------------------------------------------------------
+
+fn quit(handle: &AppHandle, state: &AppState) {
+    if !begin_quit(handle, state) {
+        handle.exit(0);
+    }
+}
+
+/// Hides the window and exits once the local server has stopped. False when
+/// there is nothing to wait for, or it has already begun: exiting may go on.
+fn begin_quit(handle: &AppHandle, state: &AppState) -> bool {
+    if state.quitting.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    state.runtime().stop_for_quit(&state.life);
+    if state.life.wait_idle(Duration::ZERO) {
+        return false;
+    }
+    for win in handle.webview_windows().values() {
+        let _ = win.hide();
+    }
+    let (handle, state) = (handle.clone(), state.clone());
+    thread::spawn(move || {
+        state.wait_for_stops();
+        handle.exit(0);
+    });
+    true
+}
+
+impl Runtime {
+    fn stop_for_quit(&mut self, life: &Arc<Lifecycle>) {
+        self.cancel_pending(life);
+        self.stop_local(life);
+    }
+}
+
+impl AppState {
+    fn wait_for_stops(&self) {
+        let method = self.fixed.server.stop_method();
+        self.life
+            .wait_idle(method.timeout() + Duration::from_secs(6));
+    }
+}
+
+/// `kill`, Ctrl-C in a terminal, and the terminal closing quit as the menu
+/// does.
+#[cfg(unix)]
+fn quit_on_signals(handle: &AppHandle, state: &AppState) -> std::io::Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+    let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGINT, SIGHUP])?;
+    let (handle, state) = (handle.clone(), state.clone());
+    thread::spawn(move || {
+        for _ in signals.forever() {
+            let (app, state) = (handle.clone(), state.clone());
+            let _ = handle.run_on_main_thread(move || quit(&app, &state));
+        }
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Starting the app
+// ---------------------------------------------------------------------------
+
+/// The address Tauri serves the bundled page at.
+fn launcher_url() -> Url {
+    let base = if cfg!(windows) {
+        "http://tauri.localhost/index.html"
+    } else {
+        "tauri://localhost/index.html"
+    };
+    Url::parse(base).expect("a valid address")
+}
+
+fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
+    // Made here, not from tauri.conf.json ("create": false), so the rules are
+    // in place before the first page loads.
+    let config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|w| w.label == MAIN && !w.create)
+        .ok_or("tauri.conf.json needs a window labelled main with \"create\": false")?;
+
+    let (for_nav, for_new, for_download) = (state.clone(), state.clone(), state.clone());
+    let handle = app.handle().clone();
+    let downloads = app.path().download_dir().ok();
+    let window = WebviewWindowBuilder::from_config(app.handle(), config)?
+        .on_navigation(move |url| may_navigate(url, for_nav.active_origin().as_deref()))
+        .on_new_window(move |url, _| {
+            match new_window(&url, for_new.active_origin().as_deref()) {
+                NewWindow::Here => show_server(&handle, &for_new, &url),
+                NewWindow::Browser => open_outside(&for_new, &url),
+                NewWindow::Refused => {}
+            }
+            NewWindowResponse::Deny
+        })
+        // Without a handler, macOS cancels every download.
+        .on_download(move |_, event| match event {
+            DownloadEvent::Requested { url, .. } => {
+                may_download(&url, for_download.active_origin().as_deref())
+            }
+            DownloadEvent::Finished { path, success, .. } => {
+                if let (true, Some(file), Some(dir)) = (success, path, &downloads) {
+                    if file.starts_with(dir) {
+                        reveal(&file);
+                    }
+                }
+                true
+            }
+            _ => true,
+        })
+        .build()?;
+
+    let focused = Arc::clone(&state.focused);
+    focused.store(window.is_focused().unwrap_or(false), Ordering::SeqCst);
+    window.on_window_event(move |event| {
+        if let tauri::WindowEvent::Focused(now) = event {
+            focused.store(*now, Ordering::SeqCst);
+        }
+    });
+    Ok(())
+}
+
+pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> {
+    context.set_assets(Box::new(Launcher::new(&shell.look)));
+    let commands = tauri::plugin::Builder::<Wry>::new("goc-desktop")
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            connect,
+            retry,
+            add_server,
+            update_server,
+            remove_server,
+            open_switcher,
+            return_to_active,
+        ])
+        .build();
+
+    // First, so a second launch hands over to this one before it does anything.
+    let builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| {
+            focus_window(app)
+        }))
+        .plugin(commands);
+    let app = (shell.extend)(builder)
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            let life = Lifecycle::new(
+                app.path().app_data_dir()?,
+                app.path().app_config_dir()?,
+                shell.log_file,
+            );
+            let servers = SavedServers::load(&life.config_dir.join(FILE_NAME), shell.http);
+            let startup = servers.get().startup();
+            let state = AppState {
+                fixed: Arc::new(Fixed {
+                    name: shell.look.name,
+                    http: shell.http,
+                    port_file: shell.port_file,
+                    server: shell.server,
+                    resource_dir: app.path().resource_dir()?,
+                    launcher: launcher_url(),
+                }),
+                life: Arc::new(life),
+                runtime: Arc::new(Mutex::new(Runtime {
+                    servers,
+                    phase: Phase::Idle,
+                    message: String::new(),
+                    active_origin: None,
+                    local: None,
+                    local_port: None,
+                    generation: 0,
+                    showing_server: false,
+                    resume: None,
+                })),
+                outside: Arc::default(),
+                focused: Arc::default(),
+                quitting: Arc::default(),
+            };
+            app.manage(state.clone());
+            app.set_menu(build_menu(&handle, state.fixed.name)?)?;
+            let for_menu = state.clone();
+            app.on_menu_event(move |handle, event| on_menu(handle, &for_menu, event.id().as_ref()));
+            #[cfg(unix)]
+            quit_on_signals(&handle, &state)?;
+            build_window(app, &state)?;
+
+            // While the owner has still to choose a server, open none unasked.
+            if let Some(profile) = startup {
+                activate(&handle, &state, profile);
+            }
+            Ok(())
+        })
+        .build(context)?;
+
+    app.run(|handle, event| {
+        let Some(state) = handle.try_state::<AppState>() else {
+            return;
+        };
+        match event {
+            RunEvent::ExitRequested { api, .. } => {
+                if begin_quit(handle, &state) {
+                    api.prevent_exit();
+                }
+            }
+            // Quitting from the Dock or by AppleScript comes straight here,
+            // and the app ends when this returns.
+            RunEvent::Exit => {
+                state.runtime().stop_for_quit(&state.life);
+                state.wait_for_stops();
+            }
+            _ => {}
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 512];
+            let n = stream.read(&mut request).unwrap_or(0);
+            let _ = stream.write_all(reply);
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        (port, server)
+    }
+
+    #[test]
+    fn a_remote_server_must_answer_as_a_web_server() {
+        let (port, server) = answer_once(b"HTTP/1.1 500 Oops\r\n\r\n");
+        assert_eq!(probe_remote(&format!("http://127.0.0.1:{port}")), Ok(()));
+        let request = server.join().unwrap();
+        assert!(request.contains(&format!("\r\nHost: 127.0.0.1:{port}\r\n")));
+
+        let (port, server) = answer_once(b"SSH-2.0-OpenSSH\r\n");
+        assert!(probe_remote(&format!("http://127.0.0.1:{port}")).is_err());
+        server.join().unwrap();
+
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert!(probe_remote(&format!("http://127.0.0.1:{port}")).is_err());
+    }
+
+    #[test]
+    fn a_remote_server_may_be_an_ipv6_address() {
+        let Ok(listener) = TcpListener::bind("[::1]:0") else {
+            return; // No IPv6 on this machine.
+        };
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(probe_remote(&format!("https://[::1]:{port}")), Ok(()));
+    }
+}

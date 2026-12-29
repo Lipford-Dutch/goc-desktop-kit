@@ -1,0 +1,11 @@
+name: Stage the example's server
+description: What an app's own .github/actions/desktop-stage does, for the example app
+inputs:
+  label:
+    description: The tag or dev label being built
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: bash example/stage.sh
