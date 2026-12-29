@@ -21,6 +21,7 @@ mod store;
 
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
+pub use navigation::OutsideLinks;
 pub use origin::HttpPolicy;
 pub use resources::Resources;
 pub use server::{Control, Launch, LocalServer, PortFile, StartContext, StopMethod};
@@ -29,6 +30,7 @@ pub use server::{Control, Launch, LocalServer, PortFile, StartContext, StopMetho
 pub struct Shell {
     pub look: Look,
     pub http: HttpPolicy,
+    pub links: OutsideLinks,
     pub port_file: PortFile,
     /// In the data folder; it may be in a folder of its own there.
     pub log_file: &'static str,

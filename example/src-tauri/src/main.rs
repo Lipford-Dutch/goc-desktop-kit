@@ -3,7 +3,7 @@
 mod smoke;
 
 use goc_desktop::{
-    HttpPolicy, Launch, LocalServer, Look, PortFile, Shell, StartContext, StopMethod,
+    HttpPolicy, Launch, LocalServer, Look, OutsideLinks, PortFile, Shell, StartContext, StopMethod,
 };
 use std::process::Command;
 use std::time::Duration;
@@ -59,6 +59,7 @@ fn main() {
             example_name: "Office",
         },
         http: HttpPolicy::ThisComputer,
+        links: OutsideLinks::NewWindow,
         port_file: PortFile::Plain("local-port"),
         log_file: "example.log",
         server: Box::new(ExampleServer),

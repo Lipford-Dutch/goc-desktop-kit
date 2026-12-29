@@ -2,7 +2,7 @@
 
 use crate::files::system_program;
 use crate::launcher::Launcher;
-use crate::navigation::{may_download, may_navigate, new_window, NewWindow, OutsideOpens};
+use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, HttpPolicy};
 use crate::resources::Resources;
 use crate::server::{
@@ -67,6 +67,7 @@ struct Runtime {
 struct Fixed {
     name: &'static str,
     http: HttpPolicy,
+    links: OutsideLinks,
     port_file: PortFile,
     server: Box<dyn LocalServer>,
     /// Or why they cannot be found: only the local workspace needs them.
@@ -791,12 +792,18 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
     let handle = app.handle().clone();
     let downloads = app.path().download_dir().ok();
     let window = WebviewWindowBuilder::from_config(app.handle(), config)?
-        .on_navigation(move |url| may_navigate(url, for_nav.active_origin().as_deref()))
+        .on_navigation(move |url| {
+            let goes = navigation(url, for_nav.active_origin().as_deref(), for_nav.fixed.links);
+            if goes == Goes::Browser {
+                open_outside(&for_nav, url);
+            }
+            goes == Goes::Here
+        })
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
-                NewWindow::Here => show_server(&handle, &for_new, &url),
-                NewWindow::Browser => open_outside(&for_new, &url),
-                NewWindow::Refused => {}
+                Goes::Here => show_server(&handle, &for_new, &url),
+                Goes::Browser => open_outside(&for_new, &url),
+                Goes::Refused => {}
             }
             NewWindowResponse::Deny
         })
@@ -864,6 +871,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                 fixed: Arc::new(Fixed {
                     name: shell.look.name,
                     http: shell.http,
+                    links: shell.links,
                     port_file: shell.port_file,
                     server: shell.server,
                     resources: Resources::find(

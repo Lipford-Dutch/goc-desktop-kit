@@ -6,34 +6,52 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use url::Url;
 
+/// Which ways to another site lead to the browser. Either way the app's window
+/// never goes there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NewWindow {
-    /// On the server in use: opens in the app's own window.
+pub enum OutsideLinks {
+    /// Only a link that asks for a new window, as `target="_blank"` does. For
+    /// an app that shows what other people write, or frames of other sites.
+    NewWindow,
+    /// Also an ordinary link and a redirect, such as one to sign in at Google.
+    /// The system does not say whether the page or a frame in it is leaving,
+    /// so a frame of another site opens the browser too.
+    Any,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Goes {
+    /// The app's own window: its own page, or the server in use.
     Here,
     /// Another site: opens in the default browser, within [`OutsideOpens`].
     Browser,
     Refused,
 }
 
-/// Whether the window, or a frame in it, may go to `target`. Tauri asks for
-/// both and does not say which, so the rule is the same: the app's own page
-/// and the server in use. Everything else is refused, and nothing is opened
-/// anywhere, or a frame of another site would open a browser tab.
-pub fn may_navigate(target: &Url, active_origin: Option<&str>) -> bool {
-    is_bundled_ui_url(target) || on_server(target, active_origin)
+/// What to do when the window, or a frame in it, is leaving for `target`.
+pub fn navigation(target: &Url, active_origin: Option<&str>, links: OutsideLinks) -> Goes {
+    if is_bundled_ui_url(target) {
+        return Goes::Here;
+    }
+    match new_window(target, active_origin) {
+        Goes::Browser if links == OutsideLinks::NewWindow || active_origin.is_none() => {
+            Goes::Refused
+        }
+        goes => goes,
+    }
 }
 
 /// What to do when a page asks for a new window, as a `target="_blank"` link
 /// does. The app has one window, so nothing ever opens a second one. Only
 /// plain web addresses reach the browser: never `mailto:`, `file:`, another
 /// scheme, or one with a user name or password.
-pub fn new_window(target: &Url, active_origin: Option<&str>) -> NewWindow {
+pub fn new_window(target: &Url, active_origin: Option<&str>) -> Goes {
     if is_bundled_ui_url(target) || canonical_http_origin(target).is_none() {
-        NewWindow::Refused
+        Goes::Refused
     } else if on_server(target, active_origin) {
-        NewWindow::Here
+        Goes::Here
     } else {
-        NewWindow::Browser
+        Goes::Browser
     }
 }
 
@@ -105,6 +123,7 @@ impl OutsideOpens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use OutsideLinks::{Any, NewWindow};
 
     const SERVER: &str = "https://app.example.org";
 
@@ -128,45 +147,61 @@ mod tests {
             ("data:text/html,hi", false),
             ("about:blank", false),
         ] {
+            let goes = navigation(&url(target), Some(SERVER), NewWindow);
+            assert_eq!(goes == Goes::Here, allowed, "{target}");
+            assert_ne!(goes, Goes::Browser, "{target}");
+        }
+        for links in [NewWindow, Any] {
+            // With no server in use, only the launcher.
+            let none = |target| navigation(&url(target), None, links);
+            assert_eq!(none("tauri://localhost/index.html"), Goes::Here);
+            assert_eq!(none("http://127.0.0.1:4000/"), Goes::Refused);
+        }
+    }
+
+    #[test]
+    fn an_ordinary_link_to_another_site_reaches_the_browser_if_the_app_says_so() {
+        for (target, goes) in [
+            ("https://app.example.org/a", Goes::Here),
+            ("https://accounts.google.com/o/oauth2/auth", Goes::Browser),
+            // Another port of this machine is another server.
+            ("https://app.example.org:8443/", Goes::Browser),
+            ("mailto:sam@example.com", Goes::Refused),
+            ("https://user@example.com/", Goes::Refused),
+            ("file:///etc/passwd", Goes::Refused),
+            ("about:blank", Goes::Refused),
+        ] {
             assert_eq!(
-                may_navigate(&url(target), Some(SERVER)),
-                allowed,
+                navigation(&url(target), Some(SERVER), Any),
+                goes,
                 "{target}"
             );
         }
-        // With no server in use, only the launcher.
-        assert!(may_navigate(&url("tauri://localhost/index.html"), None));
-        assert!(!may_navigate(&url("http://127.0.0.1:4000/"), None));
-        // Another port of this machine is another server.
-        assert!(!may_navigate(
-            &url("http://127.0.0.1:4001/"),
-            Some("http://127.0.0.1:4000")
-        ));
     }
 
     #[test]
     fn new_windows_open_here_or_in_the_browser_and_only_for_web_addresses() {
         for (target, decision) in [
-            ("https://app.example.org/a?b=1", NewWindow::Here),
-            ("https://github.com/x", NewWindow::Browser),
-            ("HTTP://Example.com/", NewWindow::Browser),
-            ("https://app.example.org:8443/", NewWindow::Browser),
-            ("tauri://localhost/index.html", NewWindow::Refused),
-            ("http://tauri.localhost/index.html", NewWindow::Refused),
-            ("mailto:sam@example.com", NewWindow::Refused),
-            ("tel:+15555550100", NewWindow::Refused),
-            ("file:///etc/passwd", NewWindow::Refused),
-            ("data:text/html,hi", NewWindow::Refused),
-            ("blob:https://app.example.org/0b2d", NewWindow::Refused),
-            ("javascript:alert(1)", NewWindow::Refused),
-            ("vscode://file/etc/passwd", NewWindow::Refused),
-            ("ms-settings:privacy", NewWindow::Refused),
-            ("https://user@example.com/", NewWindow::Refused),
-            ("https://:pass@example.com/", NewWindow::Refused),
+            ("https://app.example.org/a?b=1", Goes::Here),
+            ("https://github.com/x", Goes::Browser),
+            ("HTTP://Example.com/", Goes::Browser),
+            ("https://app.example.org:8443/", Goes::Browser),
+            ("tauri://localhost/index.html", Goes::Refused),
+            ("http://tauri.localhost/index.html", Goes::Refused),
+            ("mailto:sam@example.com", Goes::Refused),
+            ("tel:+15555550100", Goes::Refused),
+            ("file:///etc/passwd", Goes::Refused),
+            ("data:text/html,hi", Goes::Refused),
+            ("blob:https://app.example.org/0b2d", Goes::Refused),
+            ("javascript:alert(1)", Goes::Refused),
+            ("vscode://file/etc/passwd", Goes::Refused),
+            ("ms-settings:privacy", Goes::Refused),
+            ("https://user@example.com/", Goes::Refused),
+            ("https://:pass@example.com/", Goes::Refused),
         ] {
             assert_eq!(new_window(&url(target), Some(SERVER)), decision, "{target}");
         }
-        assert_eq!(new_window(&url(SERVER), None), NewWindow::Browser);
+        assert_eq!(new_window(&url(SERVER), None), Goes::Browser);
     }
 
     #[test]
