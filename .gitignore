@@ -1,0 +1,6 @@
+target/
+dist-desktop/
+example/src-tauri/resources/bin/
+example/src-tauri/gen/
+crates/goc-desktop/permissions/schemas/
+.DS_Store
