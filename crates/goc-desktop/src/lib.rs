@@ -15,13 +15,15 @@ mod files;
 mod launcher;
 mod navigation;
 mod origin;
+mod resources;
 mod server;
 mod store;
 
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
 pub use origin::HttpPolicy;
-pub use server::{Launch, LocalServer, PortFile, StartContext, StopMethod};
+pub use resources::Resources;
+pub use server::{Control, Launch, LocalServer, PortFile, StartContext, StopMethod};
 
 /// Everything the shell needs to know about an app.
 pub struct Shell {
@@ -35,7 +37,9 @@ pub struct Shell {
     pub extend: fn(tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry>,
 }
 
-/// Runs the app until it quits. `context` is `tauri::generate_context!()`.
+/// Runs the app until it quits. Call it first thing in `main`: it notes where
+/// the program really is before anything can move it. `context` is
+/// `tauri::generate_context!()`.
 pub fn run(context: tauri::Context<tauri::Wry>, shell: Shell) -> tauri::Result<()> {
     app::run(context, shell)
 }

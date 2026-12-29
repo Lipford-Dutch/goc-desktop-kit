@@ -11,9 +11,46 @@ from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
+import check_links  # noqa: E402
 import publish  # noqa: E402
 
 SHA = "a" * 40
+
+
+class CheckLinks(unittest.TestCase):
+    def found(self, check, output, own=True, files=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in files:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("")
+            names = {Path(f).name for f in files if not f.startswith("Windows/")}
+            with mock.patch.object(check_links, "output", lambda *c: "Mach-O" if c[0] == "file" else output), \
+                    mock.patch.dict(os.environ, SYSTEMROOT=str(root / "Windows")):
+                return list(check(root / "bin/server", root, names, own))
+
+    def test_linux(self):
+        loads = "  NEEDED   libc.so.6\n  NEEDED   libssl.so.3\n  RUNPATH   $ORIGIN/../lib:/home/runner/lib\n"
+        self.assertEqual(self.found(check_links.linux, loads), ["search path /home/runner/lib", "libssl.so.3"])
+        self.assertEqual(self.found(check_links.linux, loads, files=["lib/libssl.so.3"]), ["search path /home/runner/lib"])
+        # The window's program may use what the package depends on.
+        self.assertEqual(self.found(check_links.linux, "  NEEDED   libgtk-3.so.0\n", own=False), [])
+
+    def test_macos(self):
+        def loads(path):
+            return f"         name {path} (offset 24)\n"
+        for path in ["/usr/lib/libSystem.B.dylib", "@loader_path/../lib/a.dylib", "@rpath/a.dylib"]:
+            self.assertEqual(self.found(check_links.mac, loads(path), files=["lib/a.dylib"]), [], path)
+        for path in ["/opt/homebrew/lib/a.dylib", "@loader_path/../lib/b.dylib", "@rpath/b.dylib", "@loader_path/../../a.dylib"]:
+            self.assertEqual(self.found(check_links.mac, loads(path), files=["lib/a.dylib"]), [path])
+
+    def test_windows(self):
+        files = ["Windows/System32/KERNEL32.dll", "Windows/System32/VCRUNTIME140.dll", "bin/own.dll"]
+        loads = "".join(f"    DLL Name: {d}\n" for d in (
+            "KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll", "OWN.dll", "VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"))
+        # The Visual C++ runtime is on build machines, not on every computer.
+        self.assertEqual(
+            self.found(check_links.windows, loads, files=files), ["VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"])
 
 
 class ResolveRelease(unittest.TestCase):

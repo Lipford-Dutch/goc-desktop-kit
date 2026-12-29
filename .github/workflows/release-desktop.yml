@@ -6,6 +6,7 @@
 #   secrets and cannot write to the repository.
 # - `sign-*` jobs have the signing secrets. They check out this repository
 #   only, at the commit the app pinned, and never run anything they were given.
+# - `check` runs the app's server from the finished installers. No secrets.
 # - `publish` can write to the app's releases. It has no other secret.
 name: Release desktop (reusable)
 
@@ -109,10 +110,16 @@ jobs:
           PRODUCT: ${{ inputs.product }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$TAG" >> "$GITHUB_OUTPUT"
-      - name: Check that the app says how to stage its server
+      - name: Check that the app says how to stage and start its server
+        env:
+          DESKTOP_DIR: ${{ inputs.desktop_dir }}
         run: |
           test -f app/.github/actions/desktop-stage/action.yml || {
             echo "::error::This commit has no .github/actions/desktop-stage. A tag from before the app moved to goc-desktop-kit is rebuilt with the workflow at that tag."
+            exit 1
+          }
+          test -f "app/$DESKTOP_DIR/boot-check.sh" || {
+            echo "::error::This commit has no $DESKTOP_DIR/boot-check.sh."
             exit 1
           }
 
@@ -370,6 +377,12 @@ jobs:
           repository: ${{ job.workflow_repository }}
           ref: ${{ job.workflow_sha }}
           persist-credentials: false
+      - name: Check out the app, for its boot check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.meta.outputs.sha }}
+          path: app
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: desktop-${{ matrix.platform }}
@@ -378,6 +391,8 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           SIGNED: ${{ needs.meta.outputs.signed }}
+          PRODUCT: ${{ inputs.product }}
+          BOOT_CHECK: app/${{ inputs.desktop_dir }}/boot-check.sh
         run: bash scripts/check-installers.sh dist-desktop described
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''

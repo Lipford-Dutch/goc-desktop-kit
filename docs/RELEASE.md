@@ -63,6 +63,12 @@ And a composite action, `.github/actions/desktop-stage/action.yml`, that puts
 the app's server in `desktop/src-tauri/resources` on each system. It gets one
 input, `label`: the tag, or `dev-<commit>`.
 
+And `desktop/boot-check.sh`, which gets the folder that holds `resources/` in an
+installed copy, starts the server from it on a data folder of its own, checks
+that it answers, stops it and starts it again. An app with background jobs stops
+the server in the middle of one and checks that the next start finishes it.
+`example/boot-check.sh` does. It must not write to the folder it is given.
+
 `wait_for_release` is for an app whose release is made by another of its
 workflows. Without it the kit makes the release itself.
 
@@ -73,7 +79,7 @@ workflows. Without it the kit makes the release itself.
 | Decide what to build | Kit scripts | Nothing |
 | Build (macOS, Windows, Linux) | The app's code and its dependencies | Nothing |
 | Sign (macOS, Windows) | Kit scripts at the pinned commit | The signing secrets |
-| Check (macOS, Windows, Linux) | Kit scripts, and the installers | Nothing |
+| Check (macOS, Windows, Linux) | Kit scripts, the installers, and the app's boot check | Nothing |
 | Publish | Kit scripts at the pinned commit | Write access to the app's releases |
 
 - **A tag is what gets built**, whether it was pushed or named by hand. A run
@@ -85,8 +91,12 @@ workflows. Without it the kit makes the release itself.
 - **A release is all four files and their checksums, or none.** A file on a
   published release is never replaced: the run fails and uploads nothing. A run
   that broke off can be run again; what it had uploaded is recognised.
-- **The checks** open each installer, and fail if a Mac program links to a
-  library outside the app and macOS.
+- **The checks** open each installer, fail if a program in it links to a library
+  that is neither in it nor part of the system, and run the app's boot check
+  from it. On macOS that runs with Homebrew's folders unreadable, because a
+  library the server opens by its path is not in any list of links. On Windows a
+  library opened that way is found only if the boot check makes the server use
+  it.
 
 ## Proving a change
 

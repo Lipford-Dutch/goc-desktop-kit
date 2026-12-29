@@ -77,6 +77,16 @@ impl Driver {
         self.until(what, script, &Value::Bool(true))
     }
 
+    /// What the example's server says of its job.
+    fn job_is(&self, what: &str, want: &str) -> Result<(), String> {
+        self.until(
+            what,
+            "fetch('/job').then(r => r.text()).then(t => { window.__job = t; }).catch(() => {});
+             window.__job || null",
+            &want.into(),
+        )
+    }
+
     /// Whether a page may call a command: "ok", or "refused".
     fn invoke(&self, what: &str, command: &str, want: &str) -> Result<(), String> {
         self.js(&format!(
@@ -116,6 +126,9 @@ fn run(d: &Driver) -> Result<(), String> {
     d.js("const f = document.createElement('iframe'); f.src = 'https://example.com/'; document.body.append(f); 0");
     thread::sleep(Duration::from_secs(2));
     d.holds("a server's page cannot leave its server", ON_SERVER)?;
+
+    d.js("fetch('/job/start'); 0");
+    d.job_is("a job is running", "running")?;
 
     // The launcher: the crate's page, with this app's name and colours.
     d.js("location.href = navigator.userAgent.includes('Windows') ? 'http://tauri.localhost/index.html?view=switcher' : 'tauri://localhost/index.html?view=switcher'; 0");
@@ -163,6 +176,10 @@ fn run(d: &Driver) -> Result<(), String> {
     d.js("document.getElementById('btn-use-local').click(); 0");
     d.holds("the local workspace opens again", ON_SERVER)?;
     d.until("at the address it had before", "location.origin", &home)?;
+    d.job_is(
+        "the job the server was stopped in the middle of is finished",
+        "done",
+    )?;
 
     // A crash.
     d.js("fetch('/crash').catch(() => {}); 0");

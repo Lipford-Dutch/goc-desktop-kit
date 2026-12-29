@@ -436,6 +436,61 @@ mod tests {
     }
 
     #[test]
+    fn a_list_an_app_saved_before_the_kit_loads_and_saves_unchanged() {
+        // As the apps' own shells write it: field order, spacing, addresses.
+        let saved = r#"{
+  "version": 1,
+  "active_profile_id": "remote-0000000000000002",
+  "remote_profiles": [
+    {
+      "id": "remote-0000000000000001",
+      "name": "Team",
+      "url": "https://app.example.org"
+    },
+    {
+      "id": "remote-0000000000000002",
+      "name": "Port",
+      "url": "https://app.example.org:8443"
+    },
+    {
+      "id": "remote-0000000000000003",
+      "name": "Dot",
+      "url": "https://app.example.org."
+    },
+    {
+      "id": "remote-0000000000000004",
+      "name": "International",
+      "url": "https://xn--bcher-kva.example"
+    },
+    {
+      "id": "remote-0000000000000005",
+      "name": "IPv4",
+      "url": "https://192.168.1.50"
+    },
+    {
+      "id": "remote-0000000000000006",
+      "name": "IPv6",
+      "url": "https://[2001:db8::1]:8443"
+    },
+    {
+      "id": "remote-0000000000000007",
+      "name": "Dev",
+      "url": "http://localhost:3000"
+    },
+    {
+      "id": "remote-0000000000000008",
+      "name": "Dev by number",
+      "url": "http://127.0.0.1"
+    }
+  ]
+}"#;
+        let (dir, mut s) = with_file(saved);
+        assert_eq!(s.get().startup().unwrap().id, "remote-0000000000000002");
+        s.edit(|_, _| Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(dir.0.join(FILE_NAME)).unwrap(), saved);
+    }
+
+    #[test]
     fn a_refused_server_stays_listed_until_its_owner_edits_or_removes_it() {
         let (dir, mut s) = with_a_refused_server();
         s.edit(|s, _| s.select("remote-ok")).unwrap();

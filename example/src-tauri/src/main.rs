@@ -17,8 +17,12 @@ impl LocalServer for ExampleServer {
         } else {
             "goc-example-server"
         };
-        let mut command = Command::new(ctx.resource_dir.join("resources/bin").join(name));
-        command.arg(ctx.port.to_string());
+        let mut command = Command::new(ctx.resources.file(&format!("resources/bin/{name}"))?);
+        command.arg(ctx.port.to_string()).arg(ctx.data_dir);
+        if matches!(self.stop_method(), StopMethod::Request { .. }) {
+            let control = format!("{} {}", ctx.control.port, ctx.control.token);
+            command.env("GOC_EXAMPLE_CONTROL", control);
+        }
         Ok(Launch {
             command,
             open_path: "/?first".into(),
@@ -26,7 +30,15 @@ impl LocalServer for ExampleServer {
     }
 
     fn stop_method(&self) -> StopMethod {
-        StopMethod::CloseInput(Duration::from_secs(5))
+        let timeout = Duration::from_secs(5);
+        // An app has one way. The example's second test run tries another.
+        if std::env::args().any(|a| a == "--smoke-refused") {
+            return StopMethod::CloseInput(timeout);
+        }
+        StopMethod::Request {
+            path: "/stop?token=",
+            timeout,
+        }
     }
 }
 

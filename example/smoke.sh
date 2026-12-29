@@ -30,10 +30,25 @@ fail() {
 
 "$app" --smoke || fail "the first run failed"
 ! running || fail "the server is still running after the app quit"
-grep -q '^stopping$' "$data/example.log" || fail "the server was not asked to stop"
+# Once when it moved to another server, once when it quit, never by a kill.
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 2 ] || fail "the server was not asked to stop each time"
+! grep -q 'killed' "$data/example.log" || fail "the server had to be killed"
 grep -q '"Nobody"' "$config/server-profiles.json" || fail "the added server was not saved"
 test -s "$data/local-port" || fail "the port was not kept"
 test ! -e "$config/local-server.json" || fail "the record of the running server was left behind"
+
+# On macOS Tauri will not say where the files of an app opened through a
+# symlink are, so from here on it runs that way.
+if [ "$(uname -s)" = Darwin ]; then
+  links="$(mktemp -d)"
+  trap 'rm -rf "$config" "$data" "$links"' EXIT
+  contents="$links/Real.app/Contents"
+  mkdir -p "$contents/MacOS" "$contents/Resources"
+  cp "$app" "$contents/MacOS/"
+  cp -R "$(dirname "$app")/resources" "$contents/Resources/"
+  ln -s Real.app "$links/Linked.app"
+  app="$links/Linked.app/Contents/MacOS/$(basename "$app")"
+fi
 
 # A list an older version saved, whose server in use is refused now, with a
 # field this version does not know.
@@ -42,6 +57,8 @@ cat > "$config/server-profiles.json" <<'JSON'
  "remote_profiles": [{"id": "remote-old", "name": "Old office", "url": "https://127.1"}]}
 JSON
 "$app" --smoke-refused || fail "the run with a refused server failed"
+! running || fail "the server is still running after the second run"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 3 ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
   grep -q "$kept" "$config/server-profiles.json" || fail "$kept was lost from the saved servers"
 done

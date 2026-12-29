@@ -5,7 +5,7 @@ use url::{Host, Url};
 /// Which servers an app may reach over plain `http://`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpPolicy {
-    /// `localhost` and `127.0.0.1` only.
+    /// `localhost`, `127.0.0.1` and `[::1]` only.
     ThisComputer,
     /// Also private networks (RFC 1918, RFC 4193) and Tailscale
     /// (`100.64.0.0/10`, `*.ts.net`). The launcher asks the person to confirm
@@ -29,14 +29,16 @@ impl HttpPolicy {
                 let [a, b, ..] = ip.octets();
                 ip.is_loopback() || ip.is_private() || (a == 100 && b & 0b1100_0000 == 64)
             }
-            Host::Ipv6(ip) => private && (ip.is_loopback() || ip.segments()[0] & 0xfe00 == 0xfc00),
+            // `::1` alone is loopback here, not the ways to write an IPv4
+            // address as an IPv6 one.
+            Host::Ipv6(ip) => ip.is_loopback() || (private && ip.segments()[0] & 0xfe00 == 0xfc00),
         }
     }
 
     fn refusal(self) -> &'static str {
         match self {
             Self::ThisComputer => {
-                "Remote servers must use https:// (http:// is only allowed for localhost or 127.0.0.1)."
+                "Remote servers must use https:// (http:// is only allowed for localhost, 127.0.0.1 or [::1])."
             }
             Self::PrivateNetworks => {
                 "Public servers must use https:// (http:// is only allowed for localhost, private networks and Tailscale)."
@@ -271,10 +273,44 @@ mod tests {
     }
 
     #[test]
+    fn plain_http_takes_the_ipv6_loopback_address_and_no_other() {
+        for (input, want) in [
+            ("http://[::1]", "http://[::1]"),
+            ("http://[::1]:8377/", "http://[::1]:8377"),
+            ("http://[0:0:0:0:0:0:0:1]:8377", "http://[::1]:8377"),
+            (
+                "http://[0000:0000:0000:0000:0000:0000:0000:0001]",
+                "http://[::1]",
+            ),
+        ] {
+            assert_eq!(check(input).as_deref(), Ok(want), "{input}");
+        }
+        for input in [
+            "http://[::ffff:127.0.0.1]:8377", // IPv4-mapped
+            "http://[::ffff:7f00:1]",         // the same, in hex
+            "http://[::127.0.0.1]",           // IPv4-compatible
+            "http://[::]:8377",               // unspecified
+            "http://[::2]",
+            "http://[fe80::1]:8377", // link-local
+            "http://[fc00::1]",      // unique-local
+            "http://[fd12:3456:789a::1]:8377",
+            "http://[2001:db8::1]:8377",
+        ] {
+            assert_eq!(check(input), Err(ThisComputer.refusal().into()), "{input}");
+        }
+        for input in [
+            "http://[::1]:8377/workflows",
+            "http://user@[::1]:8377",
+            "http://[::1%25lo]",
+        ] {
+            assert!(check(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
     fn private_http_needs_the_wider_policy() {
         for input in [
             "http://127.0.0.2",
-            "http://[::1]:3000",
             "http://10.1.2.3",
             "http://172.16.0.1",
             "http://192.168.1.50:3000",
@@ -296,6 +332,9 @@ mod tests {
             "http://100.128.0.1",
             "http://169.254.169.254",
             "http://[2001:db8::1]",
+            "http://[::]",
+            "http://[fe80::1]",
+            "http://[::ffff:192.168.1.50]",
             "http://ts.net",
             "http://.ts.net",
             "http://box.ts.net.evil.example",

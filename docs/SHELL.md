@@ -16,12 +16,29 @@ app. `example/` is the smallest app that uses it.
 - `capabilities/default.json`: `core:default` and `goc-desktop:default`, local
   only. An entry under `remote` would let a server's pages use the shell.
 
+`StartContext::resources` finds the server where the installer put it, also when
+a Mac opens the app through a symlink. A build copies the same files next to the
+program it makes, so there is nowhere else to look.
+
+A server is asked to stop in one of three ways, and killed if it has not stopped
+in the time the app gives:
+
+| `StopMethod` | How | If it cannot be asked |
+|---|---|---|
+| `Terminate` | SIGTERM | On Windows, always: ended at once |
+| `CloseInput` | Its standard input closes | Cannot happen |
+| `Request` | A GET on 127.0.0.1, at a port and with a secret made for this start | Killed at once |
+
+A server with work to hand back on Windows needs one of the last two. Puma's
+control server is a `Request` with the path `/stop?token=`.
+
 Plugins and commands only one app has go in through `Shell::extend`.
 
 ## What the shell does
 
 - **Addresses.** A saved server is an `https://` origin written plainly, or
-  `http://` where the app's policy allows it. One an older version accepted and
+  `http://` where the app's policy allows it: always `localhost`, `127.0.0.1` and
+  `[::1]`, and private networks if the app says so. One an older version accepted and
   this one refuses is listed, to edit or remove, and never opened.
 - **The window** shows the launcher and the server in use, nothing else. A link
   that asks for a new window opens in the browser if it is a web address on

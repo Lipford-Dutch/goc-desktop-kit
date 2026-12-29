@@ -1,7 +1,8 @@
 //! The bundled server on this computer: its port, starting it, stopping it
 //! gently, and finding one that a crashed app left behind.
 
-use crate::files::{create_private_dir, system_program, write_private};
+use crate::files::{create_private_dir, random_hex, system_program, write_private};
+use crate::resources::Resources;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -40,11 +41,14 @@ pub trait LocalServer: Send + Sync + 'static {
 }
 
 pub struct StartContext<'a> {
-    /// Where the installer put the files under `bundle.resources`.
-    pub resource_dir: &'a Path,
+    pub resources: &'a Resources,
     /// The app's own data folder. It exists and is private to its owner.
     pub data_dir: &'a Path,
     pub port: u16,
+    /// For [`StopMethod::Request`]: what the command must tell the server, best
+    /// in its environment, since other people on the computer can read a
+    /// command line.
+    pub control: &'a Control,
 }
 
 impl StartContext<'_> {
@@ -68,12 +72,49 @@ pub enum StopMethod {
     Terminate(Duration),
     /// The server stops when its standard input closes, on every system.
     CloseInput(Duration),
+    /// The server stops when 127.0.0.1 at [`Control::port`] is asked for `path`
+    /// followed by [`Control::token`], such as Puma's `/stop?token=`. If it
+    /// cannot be asked, or refuses, it is killed without waiting.
+    Request {
+        path: &'static str,
+        timeout: Duration,
+    },
+}
+
+/// Where a server started with [`StopMethod::Request`] listens for being told
+/// to stop, and the secret that shows the app is asking. Both are new at every
+/// start.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Control {
+    pub port: u16,
+    pub token: String,
+}
+
+impl Control {
+    pub(crate) fn new(server_port: u16) -> Result<Self, String> {
+        let mut port = free_port()?;
+        while port == server_port {
+            port = free_port()?;
+        }
+        Ok(Self {
+            port,
+            token: random_hex(24),
+        })
+    }
+
+    /// False if the server cannot have heard, or said no. One that stops
+    /// before it answers has heard.
+    fn ask(&self, path: &str) -> bool {
+        http_get(self.port, &format!("{path}{}", self.token))
+            .is_ok_and(|status| status.is_none_or(|s| (200..300).contains(&s)))
+    }
 }
 
 impl StopMethod {
     pub(crate) fn timeout(self) -> Duration {
         match self {
             Self::Terminate(t) | Self::CloseInput(t) => t,
+            Self::Request { timeout, .. } => timeout,
         }
     }
 }
@@ -160,18 +201,26 @@ fn port_is_free(port: u16) -> bool {
 
 /// The status the server answers `path` with, if it answers.
 pub(crate) fn http_status(port: u16, path: &str) -> Option<u16> {
+    http_get(port, path).ok().flatten()
+}
+
+/// Asks the server for `path`. An error means the request was not sent; `None`
+/// that nothing which reads as an HTTP answer came back.
+fn http_get(port: u16, path: &str) -> std::io::Result<Option<u16>> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250)).ok()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(250))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let request =
         format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).ok()?;
+    stream.write_all(request.as_bytes())?;
     // "HTTP/1.1 200" is all that is needed, however it is split up.
     let mut head = Vec::new();
-    stream.take(12).read_to_end(&mut head).ok()?;
+    let _ = stream.take(12).read_to_end(&mut head);
     let head = String::from_utf8_lossy(&head);
-    head.strip_prefix("HTTP/1.")?.get(2..5)?.parse().ok()
+    Ok(head
+        .strip_prefix("HTTP/1.")
+        .and_then(|rest| rest.get(2..5)?.parse().ok()))
 }
 
 // ---------------------------------------------------------------------------
@@ -229,6 +278,7 @@ impl Log {
 pub(crate) struct ServerProcess {
     pid: u32,
     method: StopMethod,
+    control: Control,
     child: Mutex<Child>,
     input: Mutex<Option<ChildStdin>>,
     /// How it ended, as the system says it: "exit status: 1".
@@ -237,12 +287,17 @@ pub(crate) struct ServerProcess {
 }
 
 impl ServerProcess {
-    pub fn start(mut command: Command, method: StopMethod, log: &Log) -> Result<Arc<Self>, String> {
+    pub fn start(
+        mut command: Command,
+        method: StopMethod,
+        control: Control,
+        log: &Log,
+    ) -> Result<Arc<Self>, String> {
         log.trim(LOG_MAX_BYTES);
         let (out, err) = log.outputs();
         command.stdout(out).stderr(err).stdin(match method {
             StopMethod::CloseInput(_) => Stdio::piped(),
-            StopMethod::Terminate(_) => Stdio::null(),
+            StopMethod::Terminate(_) | StopMethod::Request { .. } => Stdio::null(),
         });
         // Its own process group, so it and what it starts can be stopped
         // together, and a terminal's Ctrl-C does not reach it.
@@ -265,6 +320,7 @@ impl ServerProcess {
         Ok(Arc::new(Self {
             pid: child.id(),
             method,
+            control,
             input: Mutex::new(child.stdin.take()),
             child: Mutex::new(child),
             ended: Mutex::new(None),
@@ -317,14 +373,24 @@ impl ServerProcess {
     ///
     /// [`watch`]: Self::watch
     pub fn stop(&self) -> &'static str {
-        match self.method {
-            StopMethod::CloseInput(_) => drop(self.input.lock().unwrap().take()),
-            StopMethod::Terminate(_) => self.while_running(|_| {
-                signal("TERM", &self.pid.to_string());
-            }),
-        }
-        let can_ask = cfg!(unix) || matches!(self.method, StopMethod::CloseInput(_));
-        if can_ask && self.wait(self.method.timeout()) {
+        let (asked, killed) = match self.method {
+            StopMethod::CloseInput(_) => {
+                drop(self.input.lock().unwrap().take());
+                (true, "")
+            }
+            StopMethod::Terminate(_) => {
+                self.while_running(|_| {
+                    signal("TERM", &self.pid.to_string());
+                });
+                (cfg!(unix), "it was ended")
+            }
+            StopMethod::Request { path, .. } => {
+                let mut asked = true;
+                self.while_running(|_| asked = self.control.ask(path));
+                (asked, "it could not be asked to stop, so it was killed")
+            }
+        };
+        if asked && self.wait(self.method.timeout()) {
             return "it stopped";
         }
         self.while_running(|child| {
@@ -332,10 +398,10 @@ impl ServerProcess {
             let _ = child.kill();
         });
         self.wait(Duration::from_secs(5));
-        if can_ask {
+        if asked {
             "it did not stop in time, so it was killed"
         } else {
-            "it was ended"
+            killed
         }
     }
 }
@@ -351,6 +417,7 @@ fn quiet(program: &str) -> Option<Command> {
     Some(command)
 }
 
+/// Windows has no `kill`, so there this does nothing and says so.
 fn signal(signal: &str, target: &str) -> bool {
     quiet("kill").is_some_and(|mut kill| {
         kill.args([&format!("-{signal}"), "--", target])
@@ -417,11 +484,13 @@ fn identity(pid: u32) -> Option<String> {
 }
 
 /// The server that is running, for a later launch to find after a crash.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 struct Record {
     pid: u32,
     data_dir: PathBuf,
     identity: String,
+    /// With [`StopMethod::Request`] only.
+    control: Option<Control>,
 }
 
 /// Starts and stops servers, one at a time, for one data folder.
@@ -465,6 +534,8 @@ impl Lifecycle {
             pid: server.pid,
             data_dir: self.data_dir.clone(),
             identity,
+            control: matches!(server.method, StopMethod::Request { .. })
+                .then(|| server.control.clone()),
         };
         if let Ok(json) = serde_json::to_vec_pretty(&record) {
             let _ = write_private(&self.record_path(), &json);
@@ -496,8 +567,11 @@ impl Lifecycle {
             "an earlier run left its server running (pid {}); stopping it",
             record.pid
         ));
-        if cfg!(unix) {
-            signal("TERM", &record.pid.to_string());
+        let asked = match (method, &record.control) {
+            (StopMethod::Request { path, .. }, Some(control)) => control.ask(path),
+            _ => signal("TERM", &record.pid.to_string()),
+        };
+        if asked {
             let deadline = Instant::now() + method.timeout();
             while still_it() && Instant::now() < deadline {
                 thread::sleep(POLL);
@@ -644,9 +718,13 @@ mod tests {
             command
         }
 
+        fn control() -> Control {
+            Control::new(0).unwrap()
+        }
+
         fn start(dir: &TempDir, script: &str, method: StopMethod) -> Arc<ServerProcess> {
             let log = Log::new(dir.0.join("app.log"));
-            let server = ServerProcess::start(shell(script), method, &log).unwrap();
+            let server = ServerProcess::start(shell(script), method, control(), &log).unwrap();
             server.watch(|_, _| {});
             server
         }
@@ -681,6 +759,98 @@ mod tests {
             assert_eq!(server.ended().as_deref(), Some("exit status: 0"));
         }
 
+        /// Answers one request on `control` with `reply`, does `then`, and
+        /// gives back the request's first line.
+        fn control_server(
+            reply: &'static str,
+            then: impl FnOnce() + Send + 'static,
+        ) -> (Control, thread::JoinHandle<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let control = Control {
+                port: listener.local_addr().unwrap().port(),
+                ..control()
+            };
+            let answer = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 512];
+                let n = stream.read(&mut request).unwrap();
+                let _ = stream.write_all(reply.as_bytes());
+                then();
+                let request = String::from_utf8_lossy(&request[..n]).into_owned();
+                request.lines().next().unwrap().to_string()
+            });
+            (control, answer)
+        }
+
+        #[test]
+        fn a_server_is_asked_to_stop_by_a_request_with_its_own_token() {
+            let method = StopMethod::Request {
+                path: "/stop?token=",
+                timeout: LONG,
+            };
+            // It answers, or it goes without answering: it has heard either way.
+            for reply in ["HTTP/1.1 200 OK\r\n\r\n", ""] {
+                let dir = TempDir::new();
+                let log = Log::new(dir.0.join("app.log"));
+                let flag = dir.0.join("stop");
+                let made = flag.clone();
+                let (control, answer) = control_server(reply, move || fs::write(made, "").unwrap());
+                let token = control.token.clone();
+                assert_eq!(token.len(), 48);
+                let script = format!("until [ -e '{}' ]; do sleep 0.05; done", flag.display());
+                let server = ServerProcess::start(shell(&script), method, control, &log).unwrap();
+                server.watch(|_, _| {});
+                assert_eq!(server.stop(), "it stopped");
+                assert_eq!(
+                    answer.join().unwrap(),
+                    format!("GET /stop?token={token} HTTP/1.1")
+                );
+            }
+        }
+
+        #[test]
+        fn a_server_that_refuses_the_request_or_cannot_hear_it_is_killed_at_once() {
+            let method = StopMethod::Request {
+                path: "/stop?token=",
+                timeout: LONG,
+            };
+            let (refuses, _answer) = control_server("HTTP/1.1 403 No\r\n\r\n", || {});
+            for control in [refuses, control()] {
+                let dir = TempDir::new();
+                let log = Log::new(dir.0.join("app.log"));
+                let server =
+                    ServerProcess::start(shell("sleep 600"), method, control, &log).unwrap();
+                server.watch(|_, _| {});
+                let begun = Instant::now();
+                assert_eq!(
+                    server.stop(),
+                    "it could not be asked to stop, so it was killed"
+                );
+                assert!(begun.elapsed() < LONG);
+                assert!(server.ended().is_some());
+            }
+        }
+
+        #[test]
+        fn a_leftover_server_is_asked_by_request_too() {
+            let method = StopMethod::Request {
+                path: "/stop?token=",
+                timeout: Duration::ZERO,
+            };
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let (control, answer) = control_server("HTTP/1.1 200 OK\r\n\r\n", || {});
+            let token = control.token.clone();
+            let server =
+                ServerProcess::start(shell("exec sleep 600"), method, control, &life.log).unwrap();
+            server.watch(|_, _| {});
+            life.record(&server);
+            life.stop_leftover(method);
+            assert!(answer.join().unwrap().contains(&token));
+            // It did not stop, so it was killed.
+            assert!(server.wait(LONG));
+        }
+
         #[test]
         fn a_server_that_will_not_stop_is_killed_with_what_it_started() {
             let dir = TempDir::new();
@@ -710,8 +880,13 @@ mod tests {
         fn a_server_that_ends_by_itself_is_noticed() {
             let dir = TempDir::new();
             let log = Log::new(dir.0.join("app.log"));
-            let server =
-                ServerProcess::start(shell("exit 3"), StopMethod::Terminate(LONG), &log).unwrap();
+            let server = ServerProcess::start(
+                shell("exit 3"),
+                StopMethod::Terminate(LONG),
+                control(),
+                &log,
+            )
+            .unwrap();
             let (tell, told) = std::sync::mpsc::channel();
             server.watch(move |_, how| tell.send(how).unwrap());
             assert_eq!(told.recv_timeout(LONG).unwrap(), "exit status: 3");
@@ -728,7 +903,8 @@ mod tests {
             let mut command = Command::new("/bin/sleep");
             command.arg("600");
             let server =
-                ServerProcess::start(command, StopMethod::Terminate(LONG), &life.log).unwrap();
+                ServerProcess::start(command, StopMethod::Terminate(LONG), control(), &life.log)
+                    .unwrap();
             server.watch(|_, _| {});
             server
         }

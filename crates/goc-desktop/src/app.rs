@@ -4,15 +4,17 @@ use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::navigation::{may_download, may_navigate, new_window, NewWindow, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, HttpPolicy};
+use crate::resources::Resources;
 use crate::server::{
-    http_status, local_origin, Lifecycle, LocalServer, PortFile, ServerProcess, StartContext,
+    http_status, local_origin, Control, Lifecycle, LocalServer, PortFile, ServerProcess,
+    StartContext,
 };
 use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store, FILE_NAME};
 use crate::Shell;
 use serde::Serialize;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::net::TcpStream;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,6 +30,8 @@ const MENU_SWITCH: &str = "goc_switch_server";
 const MENU_RELOAD: &str = "goc_reload";
 const MENU_QUIT: &str = "goc_quit";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
+/// On top of a stop's own timeout: to ask, and to kill if that did not help.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -65,7 +69,8 @@ struct Fixed {
     http: HttpPolicy,
     port_file: PortFile,
     server: Box<dyn LocalServer>,
-    resource_dir: PathBuf,
+    /// Or why they cannot be found: only the local workspace needs them.
+    resources: Result<Resources, String>,
     /// Where Tauri serves the launcher on this system.
     launcher: Url,
 }
@@ -379,10 +384,7 @@ fn start_local(
 
     // Never beside a server that is still stopping, or one a crash left.
     state.current(generation)?.stop_local(&state.life);
-    if !state
-        .life
-        .wait_idle(method.timeout() + Duration::from_secs(6))
-    {
+    if !state.life.wait_idle(method.timeout() + STOP_GRACE) {
         return Err("The previous local server is still stopping. Try again.".into());
     }
     state.life.prepare_folders()?;
@@ -391,16 +393,18 @@ fn start_local(
         .fixed
         .port_file
         .choose(&state.life.config_dir, &state.life.data_dir)?;
+    let control = Control::new(port)?;
     let launch = state.fixed.server.launch(&StartContext {
-        resource_dir: &state.fixed.resource_dir,
+        resources: state.fixed.resources.as_ref().map_err(Clone::clone)?,
         data_dir: &state.life.data_dir,
         port,
+        control: &control,
     })?;
 
     let server = {
         // Under the lock, so a switch always finds a started server to stop.
         let mut rt = state.current(generation)?;
-        let server = ServerProcess::start(launch.command, method, &state.life.log)?;
+        let server = ServerProcess::start(launch.command, method, control, &state.life.log)?;
         rt.local = Some(Arc::clone(&server));
         server
     };
@@ -463,14 +467,10 @@ fn local_ended(handle: &AppHandle, state: &AppState, server: &Arc<ServerProcess>
 fn probe_remote(origin: &str) -> Result<(), String> {
     let url = Url::parse(origin).map_err(|e| format!("The address is not valid: {e}."))?;
     let host = url.host_str().ok_or("The address has no hostname.")?;
-    let port = url
-        .port_or_known_default()
-        .ok_or("The address has no port.")?;
-
-    // The parser keeps IPv6 addresses in brackets; the lookup wants them bare.
-    let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let addresses = (bare, port)
-        .to_socket_addrs()
+    // Not from `host`: an IPv6 address is in brackets there, and would be
+    // looked up as a name.
+    let addresses = url
+        .socket_addrs(|| None)
         .map_err(|e| format!("Could not look up {host}: {e}."))?;
     let mut last = format!("No network address was found for {host}.");
     let mut connected = None;
@@ -526,8 +526,11 @@ fn connect(handle: AppHandle, state: State<'_, AppState>, id: String) -> Result<
 
 #[tauri::command]
 fn retry(handle: AppHandle, state: State<'_, AppState>) -> Snapshot {
-    let target = state.runtime().servers.get().active();
-    activate(&handle, &state, target);
+    // None while the person has still to choose a server.
+    let target = state.runtime().servers.get().startup();
+    if let Some(target) = target {
+        activate(&handle, &state, target);
+    }
     state.snapshot()
 }
 
@@ -739,8 +742,7 @@ impl Runtime {
 impl AppState {
     fn wait_for_stops(&self) {
         let method = self.fixed.server.stop_method();
-        self.life
-            .wait_idle(method.timeout() + Duration::from_secs(6));
+        self.life.wait_idle(method.timeout() + STOP_GRACE);
     }
 }
 
@@ -826,6 +828,8 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
 }
 
 pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> {
+    // Once, before anything else: an update or a move changes the answer.
+    let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
     context.set_assets(Box::new(Launcher::new(&shell.look)));
     let commands = tauri::plugin::Builder::<Wry>::new("goc-desktop")
         .invoke_handler(tauri::generate_handler![
@@ -862,7 +866,10 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                     http: shell.http,
                     port_file: shell.port_file,
                     server: shell.server,
-                    resource_dir: app.path().resource_dir()?,
+                    resources: Resources::find(
+                        app.path().resource_dir().map_err(|e| e.to_string()),
+                        exe.as_deref().ok().filter(|_| cfg!(target_os = "macos")),
+                    ),
                     launcher: launcher_url(),
                 }),
                 life: Arc::new(life),
@@ -957,9 +964,24 @@ mod tests {
     #[test]
     fn a_remote_server_may_be_an_ipv6_address() {
         let Ok(listener) = TcpListener::bind("[::1]:0") else {
-            return; // No IPv6 on this machine.
+            eprintln!("skipped: no IPv6 on this machine");
+            return;
         };
         let port = listener.local_addr().unwrap().port();
         assert_eq!(probe_remote(&format!("https://[::1]:{port}")), Ok(()));
+
+        // Over http it must also answer, asked for by its own name.
+        let (mut first, _) = listener.accept().unwrap();
+        assert_eq!(first.read(&mut [0u8; 1]).unwrap(), 0);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 512];
+            let n = stream.read(&mut request).unwrap();
+            stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            String::from_utf8_lossy(&request[..n]).into_owned()
+        });
+        assert_eq!(probe_remote(&format!("http://[::1]:{port}")), Ok(()));
+        let request = server.join().unwrap();
+        assert!(request.contains(&format!("\r\nHost: [::1]:{port}\r\n")));
     }
 }
