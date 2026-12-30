@@ -14,9 +14,9 @@ use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
 const POLL: Duration = Duration::from_millis(100);
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Next to the saved servers: the server this app started, while it runs.
@@ -358,11 +358,6 @@ impl ServerProcess {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(CREATE_NO_WINDOW);
         }
         let mut child = lock.spawn(&mut command).map_err(|e| {
             format!(

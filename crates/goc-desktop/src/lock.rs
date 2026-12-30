@@ -43,24 +43,52 @@ impl Lock {
         command.spawn()
     }
 
-    /// Another program started in this same moment gets it too; the only ones
-    /// the shell starts are short.
+    /// The program is made without being run, given a handle of its own, and
+    /// then run. The app's handle is never one that others can inherit, so
+    /// nothing else that is started in this moment gets it.
     #[cfg(windows)]
     pub fn spawn(self, command: &mut Command) -> io::Result<Child> {
+        use std::os::windows::process::CommandExt;
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+        let mut child = command
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .spawn()?;
+        self.give_and_run(&child).inspect_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+        })?;
+        Ok(child)
+    }
+
+    #[cfg(windows)]
+    fn give_and_run(&self, child: &Child) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
-        // SAFETY: the handle is open for as long as `self` is.
-        let done = unsafe {
-            SetHandleInformation(
+        use std::os::windows::process::ChildExt;
+        use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, ResumeThread};
+        // What the program starts gets it too, so it can inherit there.
+        let inherit = 1;
+        let mut theirs = std::ptr::null_mut();
+        // SAFETY: all three handles are open, and `theirs` is written to only.
+        // It is a handle of the program's, not of this app's, to close.
+        let given = unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
                 self.0.as_raw_handle(),
-                HANDLE_FLAG_INHERIT,
-                HANDLE_FLAG_INHERIT,
+                child.as_raw_handle(),
+                &mut theirs,
+                0,
+                inherit,
+                DUPLICATE_SAME_ACCESS,
             )
         };
-        if done == 0 {
+        // SAFETY: the handle of the thread is open for as long as `child` is.
+        if given == 0
+            || unsafe { ResumeThread(child.main_thread_handle().as_raw_handle()) } == u32::MAX
+        {
             return Err(io::Error::last_os_error());
         }
-        command.spawn()
+        Ok(())
     }
 }
 
@@ -104,6 +132,25 @@ mod tests {
     use super::*;
     use crate::files::tests::TempDir;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A program that would run for minutes.
+    fn waiting() -> Command {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "600", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("600");
+            c
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
 
     #[test]
     fn one_at_a_time_has_it_and_a_program_keeps_it_until_it_ends() {
@@ -115,22 +162,43 @@ mod tests {
         drop(first);
         let lock = take().unwrap();
 
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("ping");
-            c.args(["-n", "600", "127.0.0.1"]);
-            c
-        } else {
-            let mut c = Command::new("/bin/sleep");
-            c.arg("600");
-            c
-        };
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-        let mut program = lock.spawn(command.stderr(Stdio::null())).unwrap();
+        let mut program = lock.spawn(&mut waiting()).unwrap();
         let held = take().is_none();
         program.kill().unwrap();
         program.wait().unwrap();
         assert!(held, "the program did not get it");
         assert!(take().is_some());
+    }
+
+    #[test]
+    fn a_program_started_in_the_same_moment_does_not_get_it() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.lock");
+        for round in 0..10 {
+            let lock = Lock::take(&path, Duration::ZERO).unwrap().unwrap();
+            let done = AtomicBool::new(false);
+            let (mut program, others) = thread::scope(|scope| {
+                let others = scope.spawn(|| {
+                    let mut others = vec![waiting().spawn().unwrap()];
+                    while !done.load(Ordering::SeqCst) {
+                        others.push(waiting().spawn().unwrap());
+                    }
+                    others
+                });
+                let program = lock.spawn(&mut waiting());
+                done.store(true, Ordering::SeqCst);
+                (program.unwrap(), others.join().unwrap())
+            });
+            program.kill().unwrap();
+            program.wait().unwrap();
+            let free = Lock::take(&path, Duration::ZERO).unwrap().is_some();
+            let count = others.len();
+            for mut other in others {
+                let _ = other.kill();
+                let _ = other.wait();
+            }
+            assert!(free, "round {round}: one of {count} others has it");
+        }
     }
 
     #[test]
