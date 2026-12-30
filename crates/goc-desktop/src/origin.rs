@@ -78,7 +78,7 @@ pub fn validate_and_normalize_origin(raw: &str, policy: HttpPolicy) -> Result<St
         .host()
         .ok_or("The server address must include a hostname.")?;
     let host_str = parsed.host_str().unwrap_or_default();
-    if host_str.trim_end_matches('.') == "tauri.localhost" {
+    if is_reserved_host(&parsed) {
         return Err("This hostname is reserved for the desktop app.".into());
     }
     if scheme == "http" && !policy.allows(&host) {
@@ -150,17 +150,33 @@ pub fn canonical_http_origin(url: &Url) -> Option<String> {
     Some(join_origin(url.scheme(), url.host_str()?, url.port()))
 }
 
+/// The address Tauri serves the bundled page at on this system. The other
+/// system's is an ordinary address here, which any program could answer.
+const LAUNCHER: (&str, &str) = if cfg!(windows) {
+    ("http", "tauri.localhost")
+} else {
+    ("tauri", "localhost")
+};
+
+pub fn launcher_url() -> Url {
+    let (scheme, host) = LAUNCHER;
+    Url::parse(&format!("{scheme}://{host}/index.html")).expect("a valid address")
+}
+
 /// Whether `url` is the app's own bundled page, which never has a port or
 /// credentials.
 pub fn is_bundled_ui_url(url: &Url) -> bool {
-    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
-        return false;
-    }
-    match url.scheme() {
-        "tauri" => url.host_str() == Some("localhost"),
-        "http" | "https" => url.host_str() == Some("tauri.localhost"),
-        _ => false,
-    }
+    (url.scheme(), url.host_str().unwrap_or_default()) == LAUNCHER
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+/// Whether `url` has the host name Tauri keeps for itself. No server may have
+/// it, and nothing opens it, whichever system this is.
+pub fn is_reserved_host(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.trim_end_matches('.') == "tauri.localhost")
 }
 
 #[cfg(test)]
@@ -372,15 +388,19 @@ mod tests {
     }
 
     #[test]
-    fn the_bundled_page_has_no_port_or_credentials() {
+    fn only_the_address_this_system_serves_the_launcher_at_is_the_bundled_page() {
+        let windows = cfg!(windows);
         for (url, bundled) in [
-            ("tauri://localhost/index.html", true),
-            ("http://tauri.localhost/index.html", true),
-            ("https://tauri.localhost/index.html", true),
+            ("tauri://localhost/index.html", !windows),
+            ("http://tauri.localhost/index.html", windows),
+            // An ordinary address, which another program could answer.
+            ("https://tauri.localhost/index.html", false),
             ("http://tauri.localhost:8080/index.html", false),
             ("http://user@tauri.localhost/", false),
             ("http://user:pw@tauri.localhost/", false),
             ("tauri://localhost:1/", false),
+            ("tauri://user@localhost/", false),
+            ("tauri://other/", false),
             ("https://localhost/", false),
             ("https://tauri.localhost.evil.example/", false),
             ("about:blank", false),

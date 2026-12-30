@@ -1,7 +1,7 @@
 //! What the window may show, what may open in the browser, and what may be
 //! downloaded.
 
-use crate::origin::{canonical_http_origin, is_bundled_ui_url};
+use crate::origin::{canonical_http_origin, is_bundled_ui_url, is_reserved_host};
 use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -47,7 +47,10 @@ pub fn navigation(target: &Url, active_origin: Option<&str>, links: OutsideLinks
 /// plain web addresses reach the browser: never `mailto:`, `file:`, another
 /// scheme, or one with a user name or password.
 pub fn new_window(target: &Url, active_origin: Option<&str>) -> Goes {
-    if is_bundled_ui_url(target) || canonical_http_origin(target).is_none() {
+    if is_bundled_ui_url(target)
+        || is_reserved_host(target)
+        || canonical_http_origin(target).is_none()
+    {
         Goes::Refused
     } else if on_server(target, active_origin) {
         Goes::Here
@@ -124,6 +127,7 @@ impl OutsideOpens {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::origin::launcher_url;
     use OutsideLinks::{Any, NewWindow};
 
     const SERVER: &str = "https://app.example.org";
@@ -135,8 +139,9 @@ mod tests {
     #[test]
     fn the_window_stays_on_the_launcher_and_the_server_in_use() {
         for (target, allowed) in [
-            ("tauri://localhost/index.html?view=switcher", true),
-            ("http://tauri.localhost/index.html", true),
+            ("tauri://localhost/index.html?view=switcher", !cfg!(windows)),
+            ("http://tauri.localhost/index.html", cfg!(windows)),
+            ("https://tauri.localhost/index.html", false),
             ("https://app.example.org/projects/42", true),
             ("https://github.com/Lipford-Dutch", false),
             ("http://app.example.org/", false),
@@ -154,8 +159,8 @@ mod tests {
         }
         for links in [NewWindow, Any] {
             // With no server in use, only the launcher.
-            let none = |target| navigation(&url(target), None, links);
-            assert_eq!(none("tauri://localhost/index.html"), Goes::Here);
+            let none = |target: &str| navigation(&url(target), None, links);
+            assert_eq!(none(launcher_url().as_str()), Goes::Here);
             assert_eq!(none("http://127.0.0.1:4000/"), Goes::Refused);
         }
     }
@@ -171,6 +176,7 @@ mod tests {
             ("https://user@example.com/", Goes::Refused),
             ("file:///etc/passwd", Goes::Refused),
             ("about:blank", Goes::Refused),
+            ("https://tauri.localhost/", Goes::Refused),
         ] {
             assert_eq!(
                 navigation(&url(target), Some(SERVER), Any),

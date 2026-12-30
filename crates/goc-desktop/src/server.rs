@@ -442,42 +442,46 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// When a process started and which program it runs, read from the system.
-/// Two processes that ever had the same pid differ in it.
+/// What tells this process from every other that has had or will have its pid:
+/// when it started, for one that leads its own group, as every server started
+/// here does. Not which program it runs: a start script that ends in `exec`
+/// becomes another one and is still the same process.
+///
+/// Linux counts from the start of the system, in hundredths of a second, so
+/// which start of the system it was belongs to it.
 #[cfg(target_os = "linux")]
 fn identity(pid: u32) -> Option<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    // For a moment after a start the new process is still this program.
-    if fs::read_link("/proc/self/exe").is_ok_and(|own| own == exe) {
-        return None;
-    }
-    let exe = exe.to_string_lossy();
-    // An update replaces the program under a server that still runs.
-    let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the name, which may hold anything, the 20th field is the start.
-    let started = stat.rsplit_once(')')?.1.split_whitespace().nth(19)?;
-    Some(format!("{} {started} {exe}", boot.trim()))
+    // After the name, which may hold anything: the 3rd field is the group and
+    // the 20th the start.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let leads = fields.nth(2)? == pid.to_string();
+    let started = fields.nth(16)?;
+    leads.then(|| format!("{} {started}", boot.trim()))
 }
 
+/// To the second. For another process to have the same pid and second, the
+/// system would have to go through every pid there is within it.
 #[cfg(target_os = "macos")]
 fn identity(pid: u32) -> Option<String> {
     let out = quiet("ps")?
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
-        .args(["-o", "lstart=,comm=", "-p", &pid.to_string()])
+        .args(["-o", "pgid=,lstart=", "-p", &pid.to_string()])
         .output()
         .ok()?;
     let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !line.is_empty()).then_some(line)
+    let (group, started) = line.split_once(' ')?;
+    (out.status.success() && group == pid.to_string()).then(|| started.trim().to_string())
 }
 
+/// To less than a millionth of a second. Windows has no groups to lead.
 #[cfg(windows)]
 fn identity(pid: u32) -> Option<String> {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
-         if ($p) {{ $p.CreationDate.ToUniversalTime().ToString('o') + ' ' + $p.ExecutablePath }}"
+         if ($p) {{ $p.CreationDate.ToUniversalTime().ToString('o') }}"
     );
     let out = quiet("powershell")?
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
@@ -533,13 +537,8 @@ impl Lifecycle {
     /// Notes the server that is running, so that the next launch can end it if
     /// this one does not get to.
     pub fn record(&self, server: &ServerProcess) {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let identity = loop {
-            match identity(server.pid) {
-                Some(identity) => break identity,
-                None if server.ended().is_some() || Instant::now() > deadline => return,
-                None => thread::sleep(Duration::from_millis(5)),
-            }
+        let Some(identity) = identity(server.pid) else {
+            return;
         };
         let record = Record {
             pid: server.pid,
@@ -889,7 +888,7 @@ mod tests {
                 .parse()
                 .unwrap();
             let deadline = Instant::now() + Duration::from_secs(5);
-            while identity(child).is_some_and(|i| i.contains("sleep")) {
+            while signal("0", &child.to_string()) {
                 assert!(Instant::now() < deadline, "its child is still running");
                 thread::sleep(Duration::from_millis(20));
             }
@@ -918,7 +917,6 @@ mod tests {
             Arc::new(life)
         }
 
-        /// Not through a shell: which program runs is part of what is recorded.
         fn sleep() -> Command {
             let mut command = Command::new("/bin/sleep");
             command.arg("600");
@@ -941,6 +939,45 @@ mod tests {
             lifecycle(&dir).stop_leftover(StopMethod::Terminate(LONG));
             assert!(server.wait(LONG));
             assert!(!dir.0.join("config").join(RECORD_FILE).exists());
+        }
+
+        #[test]
+        fn a_start_script_that_becomes_the_server_is_still_recognised() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let script = "echo script; sleep 0.3; echo server; exec sleep 600";
+            let log = Log::new(dir.0.join("app.log"));
+            let method = StopMethod::Terminate(LONG);
+            let server = ServerProcess::start(shell(script), method, control(), &log).unwrap();
+            server.watch(|_, _| {});
+            // The app dies while the script is still running.
+            life.record(&server);
+            wait_for(&dir, "server");
+            thread::sleep(Duration::from_millis(200));
+            life.stop_leftover(method);
+            assert!(server.wait(LONG), "it was left running");
+        }
+
+        #[test]
+        fn a_process_is_known_by_its_start_and_only_if_it_leads_its_group() {
+            let same_group = Command::new("/bin/sleep").arg("600").spawn();
+            let mut same_group = same_group.unwrap();
+            assert_eq!(identity(same_group.id()), None);
+            same_group.kill().unwrap();
+            same_group.wait().unwrap();
+            assert_eq!(identity(same_group.id()), None);
+
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let first = sleeping(&life);
+            // macOS says when to the second.
+            thread::sleep(Duration::from_millis(1100));
+            let second = sleeping(&life);
+            assert!(identity(first.pid).is_some());
+            assert_eq!(identity(first.pid), identity(first.pid));
+            assert_ne!(identity(first.pid), identity(second.pid));
+            first.stop();
+            second.stop();
         }
 
         #[test]

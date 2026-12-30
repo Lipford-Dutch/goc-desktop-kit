@@ -25,6 +25,10 @@ on:
         description: 'Folder that holds src-tauri'
         default: desktop
         type: string
+      entitlements:
+        description: 'A file in the app with the entitlements its Mac programs are signed with. Empty for none'
+        default: ''
+        type: string
       release_tag:
         description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
         default: ''
@@ -79,6 +83,8 @@ jobs:
       label: ${{ steps.meta.outputs.label }}
       version: ${{ steps.version.outputs.version }}
       signed: ${{ steps.meta.outputs.signed }}
+      # Handed on from here, before any of the app's code has run.
+      entitlements: ${{ steps.entitlements.outputs.plist }}
     steps:
       - name: Check out the kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -110,6 +116,14 @@ jobs:
           PRODUCT: ${{ inputs.product }}
           TAG: ${{ steps.meta.outputs.tag }}
         run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$TAG" >> "$GITHUB_OUTPUT"
+      - name: Read the entitlements
+        id: entitlements
+        if: inputs.entitlements != ''
+        env:
+          ENTITLEMENTS_FILE: ${{ inputs.entitlements }}
+        run: |
+          plist="$(python3 kit/scripts/entitlements.py read "app/$ENTITLEMENTS_FILE")"
+          echo "plist=$plist" >> "$GITHUB_OUTPUT"
       - name: Check that the app says how to stage and start its server
         env:
           DESKTOP_DIR: ${{ inputs.desktop_dir }}
@@ -283,6 +297,7 @@ jobs:
           PRODUCT: ${{ inputs.product }}
           NAME: ${{ inputs.artifact_prefix }}-${{ needs.meta.outputs.label }}
           SIGNED: ${{ needs.meta.outputs.signed }}
+          ENTITLEMENTS: ${{ needs.meta.outputs.entitlements }}
           APPLE_CERT_P12: ${{ secrets.APPLE_CERT_P12 }}
           APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
           APPLE_SIGN_IDENTITY: "${{ secrets.APPLE_SIGN_IDENTITY || 'Developer ID Application: Keith Bloemendaal (7J7BA9AK78)' }}"
@@ -392,6 +407,7 @@ jobs:
           VERSION: ${{ needs.meta.outputs.version }}
           SIGNED: ${{ needs.meta.outputs.signed }}
           PRODUCT: ${{ inputs.product }}
+          ENTITLEMENTS: ${{ needs.meta.outputs.entitlements }}
           BOOT_CHECK: app/${{ inputs.desktop_dir }}/boot-check.sh
         run: bash scripts/check-installers.sh dist-desktop described
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}

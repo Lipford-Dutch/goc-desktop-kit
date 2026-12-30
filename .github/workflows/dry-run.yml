@@ -29,3 +29,5 @@ jobs:
       product: GoC Example
       artifact_prefix: GoC-Example
       desktop_dir: example
+      # It needs none; Rails and Elixir apps do, and this proves the way there.
+      entitlements: example/entitlements.plist

@@ -123,6 +123,8 @@ fn run(d: &Driver) -> Result<(), String> {
     )?;
 
     d.js("location.href = 'https://example.com/'; 0");
+    // The address the launcher has on the other systems is an ordinary one here.
+    d.js("location.href = navigator.userAgent.includes('Windows') ? 'https://tauri.localhost/' : 'http://tauri.localhost/'; 0");
     d.js("const f = document.createElement('iframe'); f.src = 'https://example.com/'; document.body.append(f); 0");
     thread::sleep(Duration::from_secs(2));
     d.holds("a server's page cannot leave its server", ON_SERVER)?;

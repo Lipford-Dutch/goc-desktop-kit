@@ -4,7 +4,7 @@
 #
 # The app is only ever read and signed here, never run. With SIGNED=false (a
 # dry run without secrets) it gets an ad-hoc signature and "unsigned" in its
-# name.
+# name. ENTITLEMENTS is what entitlements.py read from the app's file, or empty.
 set -euo pipefail
 tarball="$1" out="$2"
 work="$(mktemp -d "$RUNNER_TEMP/sign.XXXXXX")"
@@ -59,16 +59,27 @@ staple() {
   xcrun stapler validate "$1"
 }
 
+# Programs get the app's entitlements; Apple refuses them on a library.
+entitled=()
+if [ -n "$ENTITLEMENTS" ]; then
+  python3 "$(dirname "$0")/entitlements.py" write "$work/entitlements.plist"
+  entitled=(--entitlements "$work/entitlements.plist")
+fi
+
 # Every program and library inside, deepest first, then the app around them.
 main="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
 while IFS= read -r -d '' file; do
   [ "$file" != "$main" ] || continue
-  if [[ "$(file -b "$file")" == *Mach-O* ]]; then
-    echo "Signing ${file#"$app/"}"
+  kind_of="$(file -b "$file")"
+  [[ "$kind_of" == *Mach-O* ]] || continue
+  echo "Signing ${file#"$app/"}"
+  if [[ "$kind_of" == *executable* ]]; then
+    sign ${entitled[@]+"${entitled[@]}"} "$file"
+  else
     sign "$file"
   fi
 done < <(find "$app" -depth -type f -print0)
-sign "$app"
+sign ${entitled[@]+"${entitled[@]}"} "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 ditto -c -k --keepParent "$app" "$work/app.zip"

@@ -69,6 +69,16 @@ that it answers, stops it and starts it again. An app with background jobs stops
 the server in the middle of one and checks that the next start finishes it.
 `example/boot-check.sh` does. It must not write to the folder it is given.
 
+An app whose server compiles code as it runs, or loads extensions, as Ruby and
+Elixir do, also passes `entitlements`: the path of a plist in the app. Every
+program in the Mac app is signed with it, and no library. The kit accepts
+`allow-jit`, `allow-unsigned-executable-memory` and `disable-library-validation`
+and refuses the rest. The check job fails if a program has any other set.
+
+The kit signs what it is given and removes nothing. An app that bundles `.gem`
+archives or `.dSYM` folders deletes them in its stage action, or Apple refuses
+the unsigned programs inside them.
+
 `wait_for_release` is for an app whose release is made by another of its
 workflows. Without it the kit makes the release itself.
 

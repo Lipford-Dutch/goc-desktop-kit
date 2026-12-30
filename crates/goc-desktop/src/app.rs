@@ -3,7 +3,7 @@
 use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
-use crate::origin::{canonical_http_origin, is_bundled_ui_url, HttpPolicy};
+use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
 use crate::server::{
     http_status, local_origin, Control, Lifecycle, LocalServer, PortFile, ServerProcess,
@@ -424,10 +424,6 @@ fn start_local(
             return Err(format!("{name} stopped while starting ({how}). {see_log}"));
         }
         if is_ready(state, port) {
-            // Again: a start script may have become the server since.
-            if cfg!(unix) {
-                state.life.record(&server);
-            }
             state.current(generation)?.local_port = Some(port);
             return Ok((local_origin(port), launch.open_path));
         }
@@ -770,16 +766,6 @@ fn quit_on_signals(handle: &AppHandle, state: &AppState) -> std::io::Result<()> 
 // ---------------------------------------------------------------------------
 // Starting the app
 // ---------------------------------------------------------------------------
-
-/// The address Tauri serves the bundled page at.
-fn launcher_url() -> Url {
-    let base = if cfg!(windows) {
-        "http://tauri.localhost/index.html"
-    } else {
-        "tauri://localhost/index.html"
-    };
-    Url::parse(base).expect("a valid address")
-}
 
 fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
     // Made here, not from tauri.conf.json ("create": false), so the rules are

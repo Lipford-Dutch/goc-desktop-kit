@@ -4,7 +4,8 @@
 # Usage: check-installers.sh <folder of installers> <out>
 # VERSION: what they must be (empty: not checked). SIGNED: true if they must
 # have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
-# that starts its server from a folder of installed files.
+# that starts its server from a folder of installed files. ENTITLEMENTS: what
+# its Mac programs must have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
 dist="$1" out="$2"
@@ -64,6 +65,7 @@ for dmg in "$dist"/*.dmg; do
   [ "$(readlink "$mount/Applications")" = /Applications ] || fail "no Applications link"
   check_version "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" "$(basename "$app")"
   codesign --verify --deep --strict "$app"
+  python3 "$(dirname "$0")/entitlements.py" check "$app"
   if [ "$SIGNED" = true ]; then
     xcrun stapler validate "$app"
     xcrun stapler validate "$dmg"

@@ -1,7 +1,9 @@
 """Tests for scripts/: python3 -m unittest discover tests"""
 
+import base64
 import json
 import os
+import plistlib
 import subprocess
 import sys
 import tempfile
@@ -12,6 +14,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
+import entitlements  # noqa: E402
 import publish  # noqa: E402
 
 SHA = "a" * 40
@@ -51,6 +54,48 @@ class CheckLinks(unittest.TestCase):
         # The Visual C++ runtime is on build machines, not on every computer.
         self.assertEqual(
             self.found(check_links.windows, loads, files=files), ["VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"])
+
+
+class Entitlements(unittest.TestCase):
+    JIT = "com.apple.security.cs.allow-jit"
+
+    def read(self, asked):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(plistlib.dumps(asked))
+            f.flush()
+            return entitlements.read(f.name)
+
+    def test_only_what_the_kit_knows_is_signed_with(self):
+        self.assertEqual(plistlib.loads(base64.b64decode(self.read({self.JIT: True}))), {self.JIT: True})
+        for asked in [{}, [], {"com.apple.security.get-task-allow": True}, {self.JIT: False},
+                      {self.JIT: True, "com.apple.security.cs.allow-dyld-environment-variables": True}]:
+            with self.assertRaises(SystemExit, msg=asked):
+                self.read(asked)
+
+    def check(self, want, programs, library):
+        """An app with one program and one library that have these."""
+        with tempfile.TemporaryDirectory() as app:
+            for name in ("program", "library"):
+                (Path(app) / name).write_text("")
+
+            def output(tool, *args):
+                program = args[-1].endswith("program")
+                if tool == "file":
+                    return b"Mach-O 64-bit " + (b"executable" if program else b"dynamically linked shared library")
+                have = programs if program else library
+                return plistlib.dumps(have) if have else b""
+
+            env = {"ENTITLEMENTS": self.read(want) if want else ""}
+            with mock.patch.object(entitlements, "output", output), mock.patch.dict(os.environ, env):
+                entitlements.check(app)
+
+    def test_every_program_has_them_and_no_library(self):
+        jit = {self.JIT: True}
+        self.check(jit, jit, {})
+        self.check({}, {}, {})
+        for case in [(jit, {}, {}), ({}, jit, {}), (jit, jit, jit)]:
+            with self.assertRaises(SystemExit, msg=case):
+                self.check(*case)
 
 
 class ResolveRelease(unittest.TestCase):
