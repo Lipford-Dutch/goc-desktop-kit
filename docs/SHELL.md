@@ -51,7 +51,11 @@ Plugins and commands only one app has go in through `Shell::extend`.
   the app quits or moves to a remote server, and is killed if it does not. One
   left by a crash is stopped at the next start, if it is shown to be the same
   process. If it stops by itself the window says so, and Retry goes back to the
-  page that was open.
+  page that was open. There is a moment after the server is started and before
+  it is noted down, up to a second or so on Windows. If the app dies in it, the
+  next start cannot show which process that server is. If something still
+  answers on its port, the app starts no second server on the same data: it says
+  that the first may still be running, and to restart the computer.
 - **One copy** runs at a time; a second launch shows the first one's window.
 - **Files.** `server-profiles.json` keeps its format and any field the shell
   does not know. It is saved in one step before a change takes effect. A

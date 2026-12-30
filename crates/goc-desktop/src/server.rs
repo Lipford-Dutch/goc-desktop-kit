@@ -194,9 +194,12 @@ fn free_port() -> Result<u16, String> {
 /// catches a server bound to every address, which some systems let a loopback
 /// bind sit beside.
 fn port_is_free(port: u16) -> bool {
+    !answers(port) && TcpListener::bind(("127.0.0.1", port)).is_ok()
+}
+
+fn answers(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err()
-        && TcpListener::bind(addr).is_ok()
+    TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok()
 }
 
 /// The status the server answers `path` with, if it answers.
@@ -494,7 +497,9 @@ fn identity(pid: u32) -> Option<String> {
 /// The server that is running, for a later launch to find after a crash.
 #[derive(Serialize, Deserialize)]
 struct Record {
+    /// 0 from just before a start until the server is known.
     pid: u32,
+    port: u16,
     data_dir: PathBuf,
     identity: String,
     /// With [`StopMethod::Request`] only.
@@ -534,22 +539,39 @@ impl Lifecycle {
         Ok(())
     }
 
+    /// Notes that a server is about to be started on `port`. If the app dies
+    /// before [`record`](Self::record), the next launch cannot tell which
+    /// process it was, but it can tell that there may be one.
+    pub fn record_start(&self, port: u16) {
+        self.save_record(&Record {
+            pid: 0,
+            port,
+            data_dir: self.data_dir.clone(),
+            identity: String::new(),
+            control: None,
+        });
+    }
+
+    fn save_record(&self, record: &Record) {
+        if let Ok(json) = serde_json::to_vec_pretty(record) {
+            let _ = write_private(&self.record_path(), &json);
+        }
+    }
+
     /// Notes the server that is running, so that the next launch can end it if
     /// this one does not get to.
-    pub fn record(&self, server: &ServerProcess) {
+    pub fn record(&self, server: &ServerProcess, port: u16) {
         let Some(identity) = identity(server.pid) else {
             return;
         };
-        let record = Record {
+        self.save_record(&Record {
             pid: server.pid,
+            port,
             data_dir: self.data_dir.clone(),
             identity,
             control: matches!(server.method, StopMethod::Request { .. })
                 .then(|| server.control.clone()),
-        };
-        if let Ok(json) = serde_json::to_vec_pretty(&record) {
-            let _ = write_private(&self.record_path(), &json);
-        }
+        });
     }
 
     pub fn forget(&self) {
@@ -557,21 +579,29 @@ impl Lifecycle {
     }
 
     /// Ends a server that an earlier run of the app left on this data folder.
-    /// Only a process that is shown to be that server is ever touched.
-    pub fn stop_leftover(&self, method: StopMethod) {
+    /// Only a process that is shown to be that server is ever touched. An error
+    /// is one there may be, that cannot be shown to be it: starting another
+    /// would put two on the same data.
+    pub fn stop_leftover(&self, method: StopMethod) -> Result<(), String> {
         let record = fs::read(self.record_path())
             .ok()
-            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok());
+            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
+            .filter(|r| r.data_dir == self.data_dir);
+        if let Some(Record { pid: 0, port, .. }) = record {
+            if answers(port) {
+                return Err(format!(
+                    "The app closed while its local server was starting, and that server may still be running on port {port}. Restart the computer, then open the app again."
+                ));
+            }
+        }
         self.forget();
         // 0 and 1 mean a process group and init to `kill`.
-        let Some(record) = record
-            .filter(|r| r.pid > 1 && i32::try_from(r.pid).is_ok() && r.data_dir == self.data_dir)
-        else {
-            return;
+        let Some(record) = record.filter(|r| r.pid > 1 && i32::try_from(r.pid).is_ok()) else {
+            return Ok(());
         };
         let still_it = || identity(record.pid).as_deref() == Some(record.identity.as_str());
         if !still_it() {
-            return;
+            return Ok(());
         }
         self.log.line(&format!(
             "an earlier run left its server running (pid {}); stopping it",
@@ -590,6 +620,7 @@ impl Lifecycle {
         if still_it() {
             kill_tree(record.pid);
         }
+        Ok(())
     }
 
     /// Stops `server` on another thread, so the window never waits for it.
@@ -862,8 +893,8 @@ mod tests {
             let token = control.token.clone();
             let server = ServerProcess::start(sleep(), method, control, &life.log).unwrap();
             server.watch(|_, _| {});
-            life.record(&server);
-            life.stop_leftover(method);
+            life.record(&server, 9);
+            life.stop_leftover(method).unwrap();
             assert!(answer.join().unwrap().contains(&token));
             // It did not stop, so it was killed.
             assert!(server.wait(LONG));
@@ -935,8 +966,10 @@ mod tests {
         fn a_server_left_by_a_crash_is_stopped_at_the_next_start() {
             let dir = TempDir::new();
             let server = sleeping(&lifecycle(&dir));
-            lifecycle(&dir).record(&server);
-            lifecycle(&dir).stop_leftover(StopMethod::Terminate(LONG));
+            lifecycle(&dir).record(&server, 9);
+            lifecycle(&dir)
+                .stop_leftover(StopMethod::Terminate(LONG))
+                .unwrap();
             assert!(server.wait(LONG));
             assert!(!dir.0.join("config").join(RECORD_FILE).exists());
         }
@@ -951,11 +984,29 @@ mod tests {
             let server = ServerProcess::start(shell(script), method, control(), &log).unwrap();
             server.watch(|_, _| {});
             // The app dies while the script is still running.
-            life.record(&server);
+            life.record(&server, 9);
             wait_for(&dir, "server");
             thread::sleep(Duration::from_millis(200));
-            life.stop_leftover(method);
+            life.stop_leftover(method).unwrap();
             assert!(server.wait(LONG), "it was left running");
+        }
+
+        #[test]
+        fn a_start_the_app_did_not_live_to_record_is_not_doubled() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let method = StopMethod::Terminate(LONG);
+            let server = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = server.local_addr().unwrap().port();
+            life.record_start(port);
+            for _ in 0..2 {
+                let why = lifecycle(&dir).stop_leftover(method).unwrap_err();
+                assert!(why.contains(&port.to_string()), "{why}");
+            }
+            // With nothing there any more, the next start goes on.
+            drop(server);
+            soon("the start goes on", || life.stop_leftover(method).is_ok());
+            assert!(!dir.0.join("config").join(RECORD_FILE).exists());
         }
 
         #[test]
@@ -985,7 +1036,7 @@ mod tests {
             let dir = TempDir::new();
             let life = lifecycle(&dir);
             let server = sleeping(&life);
-            life.record(&server);
+            life.record(&server, 9);
             let path = dir.0.join("config").join(RECORD_FILE);
             let good: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -999,11 +1050,13 @@ mod tests {
                 let mut record = good.clone();
                 record[field] = value;
                 fs::write(&path, record.to_string()).unwrap();
-                life.stop_leftover(StopMethod::Terminate(Duration::ZERO));
+                life.stop_leftover(StopMethod::Terminate(Duration::ZERO))
+                    .unwrap();
                 assert!(!path.exists());
             }
             fs::write(&path, "not json").unwrap();
-            life.stop_leftover(StopMethod::Terminate(Duration::ZERO));
+            life.stop_leftover(StopMethod::Terminate(Duration::ZERO))
+                .unwrap();
             thread::sleep(POLL * 3);
             assert!(server.ended().is_none());
             server.stop();
@@ -1015,7 +1068,7 @@ mod tests {
             let life = lifecycle(&dir);
             assert!(life.wait_idle(Duration::ZERO));
             let server = sleeping(&life);
-            life.record(&server);
+            life.record(&server, 9);
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
             assert!(server.ended().is_some());

@@ -389,7 +389,7 @@ fn start_local(
         return Err("The previous local server is still stopping. Try again.".into());
     }
     state.life.prepare_folders()?;
-    state.life.stop_leftover(method);
+    state.life.stop_leftover(method)?;
     let port = state
         .fixed
         .port_file
@@ -405,7 +405,9 @@ fn start_local(
     let server = {
         // Under the lock, so a switch always finds a started server to stop.
         let mut rt = state.current(generation)?;
-        let server = ServerProcess::start(launch.command, method, control, &state.life.log)?;
+        state.life.record_start(port);
+        let server = ServerProcess::start(launch.command, method, control, &state.life.log)
+            .inspect_err(|_| state.life.forget())?;
         rt.local = Some(Arc::clone(&server));
         server
     };
@@ -415,7 +417,7 @@ fn start_local(
         let to = app.clone();
         let _ = app.run_on_main_thread(move || local_ended(&to, &watched, &server, &how));
     });
-    state.life.record(&server);
+    state.life.record(&server, port);
 
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
