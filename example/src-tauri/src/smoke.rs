@@ -321,7 +321,7 @@ fn run_menu(d: &Driver) -> Result<(), String> {
     d.js("location.href = '/second?x=1'; 0");
     d.holds("a second page is shown", "location.pathname === '/second'")?;
     open_form(d)?;
-    screenshot();
+    screenshot("GOC_EXAMPLE_SCREENSHOT");
     d.until(
         "in the app's words",
         "['app-form-title', 'app-form-text', 'btn-app-form-submit', 'btn-app-form-close', 'app-form-fields'].map(id => document.getElementById(id).textContent).join('|')",
@@ -499,8 +499,8 @@ fn powershell() -> std::process::Command {
 }
 
 /// A picture of the screen, for a person to look at, if CI names a file for it.
-fn screenshot() {
-    let Some(file) = std::env::var_os("GOC_EXAMPLE_SCREENSHOT") else {
+fn screenshot(name: &str) {
+    let Some(file) = std::env::var_os(name) else {
         return;
     };
     // The first view of a run is drawn seconds late on a virtual screen.
@@ -511,7 +511,13 @@ fn screenshot() {
         command
     } else if cfg!(windows) {
         let mut command = powershell();
-        command.args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $s = [System.Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height; [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Location, [System.Drawing.Point]::Empty, $s.Size); $b.Save($env:GOC_EXAMPLE_SCREENSHOT)"]);
+        let script = std::env::temp_dir().join("goc-example-picture.ps1");
+        let _ = std::fs::write(&script, include_str!("picture.ps1"));
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .env("PICTURE", file)
+            .env("APP", std::process::id().to_string());
         command
     } else {
         let mut command = std::process::Command::new("import");
@@ -573,13 +579,36 @@ fn run_refused(d: &Driver) -> Result<&'static str, String> {
 fn run_prepare(d: &Driver) -> Result<&'static str, String> {
     let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
     let log = serde_json::to_string(&data.join("example.log")).map_err(|e| e.to_string())?;
+    let shows = |what, text: &str| {
+        let text = serde_json::to_string(text).unwrap_or_default();
+        let error = "document.getElementById('error')";
+        d.holds(
+            what,
+            &format!("{error}.textContent === {text} + ' See ' + {log} + '.' && !{error}.children.length"),
+        )
+    };
+    let retry = "document.getElementById('btn-retry').click(); 0";
+    let fail_with = |why: &str| {
+        std::fs::write(data.join("prepare-badly"), why).map_err(|e| e.to_string())?;
+        d.js(retry);
+        Ok::<_, String>(())
+    };
     d.until("a step that fails is reported", VIEW, &"view-error".into())?;
+    shows(
+        "in its own words, with where the log is",
+        "The example's data is from a newer version. Install that one, then press Retry.",
+    )?;
+    screenshot("GOC_EXAMPLE_STEP_SCREENSHOT");
+    let markup = "<b>Not</b> <a href=\"https://example.org\">a link</a>";
+    fail_with(markup)?;
+    shows("as text, whatever it is", markup)?;
+    fail_with("two\nlines")?;
     d.holds(
-        "with where the log is",
-        &format!("document.getElementById('error').textContent.includes({log})"),
+        "but not if it is more than a line",
+        &format!("(t => t.startsWith('Could not get GoC Example ready (') && t.endsWith(' See ' + {log} + '.'))(document.getElementById('error').textContent)"),
     )?;
     std::fs::remove_file(data.join("prepare-badly")).map_err(|e| e.to_string())?;
-    d.js("document.getElementById('btn-retry').click(); 0");
+    d.js(retry);
     d.holds(
         "retry does the step again, then starts the server",
         ON_SERVER,

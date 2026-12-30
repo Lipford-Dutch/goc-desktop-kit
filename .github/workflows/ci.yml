@@ -67,19 +67,21 @@ jobs:
         run: cargo build --release --locked --features tauri/custom-protocol
       - name: Run the example
         env:
-          GOC_EXAMPLE_SCREENSHOT: ${{ runner.temp }}/form-${{ matrix.os }}.png
+          GOC_EXAMPLE_SCREENSHOT: ${{ runner.temp }}/pictures/form.png
+          GOC_EXAMPLE_STEP_SCREENSHOT: ${{ runner.temp }}/pictures/failed-step.png
         run: |
           app=example/src-tauri/target/release/goc-example-desktop
+          mkdir -p "$RUNNER_TEMP/pictures"
           if [ "$RUNNER_OS" = Linux ]; then
             dbus-run-session -- xvfb-run -a bash example/smoke.sh "$app"
           else
             bash example/smoke.sh "$app"
           fi
-      - name: Keep the picture of the form
+      - name: Keep the pictures
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: form-${{ matrix.os }}
-          path: ${{ runner.temp }}/form-${{ matrix.os }}.png
+          name: pictures-${{ matrix.os }}
+          path: ${{ runner.temp }}/pictures
           if-no-files-found: warn
           retention-days: 7
