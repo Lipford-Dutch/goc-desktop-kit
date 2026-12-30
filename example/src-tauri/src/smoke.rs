@@ -2,8 +2,9 @@
 //! and exits 0 if the shell behaves. `--smoke-refused` does the same with the
 //! list of servers `smoke.sh` writes, and `--smoke-relaunch` opens the app again
 //! while it is quitting, `--smoke-prepare` has the step before the server
-//! fail and then take too long, and `--smoke-box` quits while a message box is
-//! open. CI runs it on macOS, Windows and Linux:
+//! fail and then take too long, `--smoke-box` quits while a message box is
+//! open, and `--smoke-download` and `--smoke-downloads` while one or three
+//! downloads are under way. CI runs it on macOS, Windows and Linux:
 //! it is what shows that the page, the commands and the rules in the crate
 //! work inside a real app.
 
@@ -19,14 +20,17 @@ const WAIT: Duration = Duration::from_secs(60);
 pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
     tauri::plugin::Builder::new("smoke")
         .on_event(|app, event| {
-            let run = match std::env::args().nth(1).as_deref() {
-                Some("--smoke") => run,
-                Some("--smoke-refused") => run_refused,
-                Some("--smoke-relaunch") => run_relaunch,
-                Some("--smoke-prepare") => run_prepare,
-                Some("--smoke-box") => run_box,
-                _ => return,
-            };
+            let run: fn(&Driver) -> Result<&'static str, String> =
+                match std::env::args().nth(1).as_deref() {
+                    Some("--smoke") => run,
+                    Some("--smoke-refused") => run_refused,
+                    Some("--smoke-relaunch") => run_relaunch,
+                    Some("--smoke-prepare") => run_prepare,
+                    Some("--smoke-box") => run_box,
+                    Some("--smoke-download") => |d: &Driver| run_downloads(d, 1),
+                    Some("--smoke-downloads") => |d: &Driver| run_downloads(d, 3),
+                    _ => return,
+                };
             if matches!(event, RunEvent::Ready) {
                 let app = app.clone();
                 thread::spawn(move || {
@@ -41,7 +45,7 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                         }
                     };
                     #[cfg(target_os = "macos")]
-                    if std::env::args().any(|a| a == "--smoke-box") {
+                    if std::env::args().any(|a| a == "--smoke-box" || a == "--smoke-download") {
                         return quit_from_the_dock(&app);
                     }
                     app.exit(code);
@@ -767,6 +771,8 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
         }
         // On Linux WebKit itself removes what is there, whoever put it there.
         others_files(d, &kept)?;
+        #[cfg(target_os = "macos")]
+        slow_trash(d, &kept)?;
         #[cfg(windows)]
         two_of_one_address(d, &kept)?;
     }
@@ -779,6 +785,39 @@ fn nothing_left(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
         return Err("a part of a failed download is left".into());
     }
     println!("smoke: no part of it is left, and the other files are");
+    Ok(())
+}
+
+/// The Trash of a Mac with many backups takes half a minute for one file.
+#[cfg(target_os = "macos")]
+fn slow_trash(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    println!("smoke: waiting until there may be more boxes");
+    thread::sleep(Duration::from_secs(61));
+    let asked = goc_desktop::smoke::slow_trash(Duration::from_secs(30));
+    click_download(d, "/save-cut-tag")?;
+    let asked = asked.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+    eventually("a failure is reported while the Trash is slow", || {
+        boxes(d) == 1
+    })?;
+    let took = asked.elapsed();
+    println!("smoke: that took {took:?}");
+    if took > Duration::from_secs(5) {
+        return Err("the box waited for the Trash".into());
+    }
+    log_ends(d, MAY_BE_THERE)?;
+    part_of(d, kept).ok_or("the part is gone before the Trash has it")?;
+    close_box(d);
+    eventually("the part goes there later", || part_of(d, kept).is_none())?;
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    eventually("the log says that, and no box", || {
+        let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
+        log.contains("the part of a download that failed is in the Trash now")
+    })?;
+    thread::sleep(Duration::from_secs(1));
+    if boxes(d) != 0 {
+        return Err("the same failure is reported twice".into());
+    }
+    goc_desktop::smoke::slow_trash(Duration::ZERO);
     Ok(())
 }
 
@@ -858,12 +897,13 @@ fn others_files(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
     click_download(d, "/save-cut-tag")?;
     let file = part()?;
     let saved = std::fs::rename(&file, data.join("moved part")).and_then(|()| save(&file));
-    others_file(d, kept, saved)?;
+    // It is another file than the part, so the shell may not even move it.
+    others_file(d, kept, saved, true)?;
 
     println!("smoke: a file is written over the part");
     click_download(d, "/save-cut-tag")?;
     let saved = save(&part()?);
-    others_file(d, kept, saved)?;
+    others_file(d, kept, saved, false)?;
 
     println!("smoke: a file comes before the web view's");
     let (tell, told) = mpsc::channel();
@@ -874,16 +914,18 @@ fn others_files(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
     });
     click_download(d, "/save-cut-tag")?;
     let saved = told.recv_timeout(WAIT).map_err(|e| e.to_string())?;
-    others_file(d, kept, saved)
+    others_file(d, kept, saved, false)
 }
 
 const OTHERS: &str = "another program's file";
 
-/// Waits for the failure, and sees what became of the other program's file.
+/// Waits for the failure, and sees what became of the other program's file. With
+/// `stays` the shell can tell that it is not the part.
 fn others_file(
     d: &Driver,
     kept: &[std::path::PathBuf],
     saved: std::io::Result<(std::path::PathBuf, std::fs::File)>,
+    stays: bool,
 ) -> Result<(), String> {
     eventually("the failure is reported", || boxes(d) == 1)?;
     close_box(d);
@@ -893,6 +935,9 @@ fn others_file(
         // The shell has no code there that touches a file.
         Ok((file, _)) if cfg!(windows) && !file.exists() => {
             println!("smoke: WebView2 removed the other program's file");
+        }
+        Ok((file, _)) if stays && !file.exists() => {
+            return Err("a file that is not the part was moved".into());
         }
         Ok((file, mut open)) if !file.exists() => {
             in_the_trash(&mut open)?;
@@ -951,6 +996,32 @@ fn run_box(d: &Driver) -> Result<&'static str, String> {
     })?;
     for file in download_files(d)? {
         std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())?;
+    Ok(PASSED)
+}
+
+/// Quits while downloads are under way and the Trash is slow. What has arrived
+/// stays, and `smoke.sh` says how long quitting may take.
+fn run_downloads(d: &Driver, count: usize) -> Result<&'static str, String> {
+    d.holds("the bundled server is shown", ON_SERVER)?;
+    // WebKit on Linux has a second file for each, with another ending.
+    let long = |file: &std::path::PathBuf| {
+        let name = download_name(file);
+        name.starts_with("goc example long") && name.ends_with(".csv")
+    };
+    let asked = goc_desktop::smoke::slow_trash(Duration::from_secs(30));
+    for which in 1..=count {
+        click_download(d, &format!("/save-long?{which}"))?;
+        eventually("a download is under way", || {
+            download_files(d).is_ok_and(|files| files.iter().filter(|f| long(f)).count() == which)
+        })?;
+    }
+    // And with one that has failed, whose part is on its way to the Trash.
+    if cfg!(target_os = "macos") && count > 1 {
+        click_download(d, "/save-cut-tag")?;
+        asked.recv_timeout(WAIT).map_err(|e| e.to_string())?;
     }
     let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
     std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())?;

@@ -100,11 +100,27 @@ run --smoke-prepare "the run with a step that fails failed"
 rm "$data/prepare-slowly"
 
 # Quitting does not wait for a person to close a message box.
-run --smoke-box "the run that quits with a message box open failed"
-[ -e "$data/quit-asked" ] || fail "the app did not quit with a message box open"
-took=$(($(date +%s) - $(date -r "$data/quit-asked" +%s)))
-[ "$took" -le 10 ] || fail "quitting with a message box open took $took seconds"
-! running || fail "the server is still running after quitting with a message box open"
+quits() {
+  run "$1" "the run that quits with $2 failed"
+  [ -e "$data/quit-asked" ] || fail "the app did not quit with $2"
+  took=$(($(date +%s) - $(date -r "$data/quit-asked" +%s)))
+  echo "smoke.sh: quitting with $2 took $took seconds"
+  [ "$took" -le "$3" ] || fail "quitting with $2 took $took seconds"
+  ! running || fail "the server is still running after quitting with $2"
+  rm "$data/quit-asked"
+}
+quits --smoke-box "a message box open" 10
+
+# Nor for downloads, also if the Trash takes 30 seconds for each. On macOS what
+# has arrived is left where it is. The other web views remove it, or do not.
+downloading() {
+  quits "$1" "$2 under way" 5
+  parts="$(find "$HOME/Downloads" -name 'goc example long*.csv' 2>/dev/null | wc -l || true)"
+  [ "$(uname -s)" != Darwin ] || [ "$parts" -eq "$3" ] || fail "$parts parts are left, not $3"
+  rm -f "$HOME/Downloads/goc example long"* "$HOME/Downloads/goc_example_long"* "$HOME/Downloads/goc example cut off"*
+}
+downloading --smoke-download "a download" 1
+downloading --smoke-downloads "three downloads" 3
 
 # On macOS Tauri will not say where the files of an app opened through a
 # symlink are, so from here on it runs that way.
@@ -127,7 +143,7 @@ cat > "$config/server-profiles.json" <<'JSON'
 JSON
 run --smoke-refused "the run with a refused server failed"
 ! running || fail "the server is still running after the second run"
-[ "$(grep -c '^stopping$' "$data/example.log")" -eq 6 ] || fail "closing its input did not stop the server"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 8 ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
   grep -q "$kept" "$config/server-profiles.json" || fail "$kept was lost from the saved servers"
 done

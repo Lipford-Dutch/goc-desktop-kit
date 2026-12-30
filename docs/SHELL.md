@@ -185,8 +185,10 @@ what it leaves behind through its process group.
   another server. A page cannot open or read these boxes. The shell deletes
   nothing: on macOS it moves the part that arrived to the Trash and says so, if
   the file there is still the one that came there first. Anything else at that
-  name stays, and the box says that a part may be there. On Linux WebKit takes a file that was cut
-  short on the way for a whole one, so nothing is said.
+  name stays, and the box says that a part may be there. It says so too if the Trash
+  takes more than two seconds; the part then goes there later, and the log says
+  that. When the app quits, a part stays where it is. On Linux WebKit takes a
+  file that was cut short on the way for a whole one, so nothing is said.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it
   stops by itself the window says so, and Retry goes back to the page that was

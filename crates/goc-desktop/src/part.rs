@@ -50,14 +50,22 @@ pub fn id_of(_: &Path) -> Option<FileId> {
 /// but for a moment in which another program can be faster. Anything else is not
 /// touched.
 pub fn clear(file: &Path, own: Option<FileId>, trash: impl Fn(&Path) -> bool) -> Part {
+    let gone = || {
+        let there = file.symlink_metadata();
+        there.is_err_and(|e| e.kind() == ErrorKind::NotFound)
+    };
     // The web view may take a moment to remove it itself.
     for _ in 0..10 {
-        let there = file.symlink_metadata();
-        if there.is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+        if gone() {
             return Part::None;
         }
-        if own.is_some() && id_of(file) == own && trash(file) {
-            return Part::Trashed;
+        if own.is_some() && id_of(file) == own {
+            // Only once: the Trash can take half a minute to say no, too.
+            return match trash(file) {
+                true => Part::Trashed,
+                false if gone() => Part::None,
+                false => Part::Left,
+            };
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -132,7 +140,13 @@ mod tests {
         let file = dir.0.join("x.csv");
         fs::write(&file, "a pa").unwrap();
         let own = id_of(&file);
-        assert_eq!(clear(&file, own, |_| false), Part::Left);
+        let asked = std::cell::Cell::new(0);
+        let refuses = |_: &Path| {
+            asked.set(asked.get() + 1);
+            false
+        };
+        assert_eq!(clear(&file, own, refuses), Part::Left);
+        assert_eq!((asked.get(), text(&file)), (1, "a pa".into()));
         fs::rename(&file, dir.0.join("elsewhere")).unwrap();
         // A link to the part is not the part.
         std::os::unix::fs::symlink(dir.0.join("elsewhere"), &file).unwrap();

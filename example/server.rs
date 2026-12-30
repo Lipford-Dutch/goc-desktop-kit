@@ -186,6 +186,15 @@ fn main() {
             }
             "/save-cut" => cut_off(&mut stream, ""),
             "/save-cut-tag" => cut_off(&mut stream, "ETag: \"1\"\r\nAccept-Ranges: bytes\r\n"),
+            path if path.starts_with("/save-long?") => {
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example long.csv\"\r\nContent-Length: 2000\r\nConnection: close\r\n\r\n{}",
+                    // Before it has 512 bytes, WebKit on Linux makes no file.
+                    "a".repeat(1000)
+                );
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
             "/save-cut-once" => cut_off_once(&mut stream),
             _ => reply(&mut stream, "200 OK", PAGE),
         });

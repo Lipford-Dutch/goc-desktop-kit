@@ -10,7 +10,7 @@ use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::AtomicBool;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use tauri::AppHandle;
@@ -21,6 +21,9 @@ const TITLE: &str = "Download failed";
 /// fail cannot keep a person from the window.
 const BOXES: usize = 3;
 const MINUTE: Duration = Duration::from_secs(60);
+/// The longest a message waits for the disk and the Trash. A Mac with many
+/// backups can take half a minute to move one file there.
+const PATIENCE: Duration = Duration::from_secs(2);
 /// The most characters of a file's name a message shows.
 const NAME_SHOWN: usize = 60;
 
@@ -350,7 +353,9 @@ fn look_for(state: AppState, file: PathBuf) {
 #[cfg(feature = "smoke")]
 pub mod smoke {
     use std::path::Path;
-    use std::sync::Mutex;
+    use std::sync::{mpsc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     type Then = Box<dyn FnOnce(&Path) + Send>;
     static THEN: Mutex<Option<Then>> = Mutex::new(None);
@@ -359,6 +364,24 @@ pub mod smoke {
     /// download and the web view has not made the file.
     pub fn when_named(then: impl FnOnce(&Path) + Send + 'static) {
         *THEN.lock().unwrap() = Some(Box::new(then));
+    }
+
+    type Slow = (Duration, mpsc::Sender<Instant>);
+    static SLOW: Mutex<Option<Slow>> = Mutex::new(None);
+
+    /// From now on the Trash takes this much longer. Says when it was asked.
+    pub fn slow_trash(longer: Duration) -> mpsc::Receiver<Instant> {
+        let (tell, told) = mpsc::channel();
+        *SLOW.lock().unwrap() = Some((longer, tell));
+        told
+    }
+
+    pub(super) fn trash_is_asked() {
+        let slow = SLOW.lock().unwrap().clone();
+        if let Some((longer, tell)) = slow {
+            let _ = tell.send(Instant::now());
+            thread::sleep(longer);
+        }
     }
 
     pub(super) fn named(file: &Path) {
@@ -377,24 +400,47 @@ pub fn finished(
     success: bool,
     cause: Cause,
 ) {
-    let quitting = state.is_quitting();
-    match state.downloads.end(url, path, success) {
-        End::Saved(file) if !quitting => reveal(&file),
+    let ended = state.downloads.end(url, path, success);
+    // This is the thread that draws the window, and quitting waits for it. What
+    // arrived stays where it is, and nobody is told.
+    if state.is_quitting() {
+        return;
+    }
+    match ended {
+        End::Saved(file) => reveal(&file),
         End::Failed(download) => {
             let (handle, state, url) = (handle.clone(), state.clone(), url.clone());
-            let clean_up = move || clean_up(&handle, &state, url, download, cause);
-            if quitting {
-                clean_up();
-            } else {
-                // This is the thread that draws the window, and a disk can be slow.
-                thread::spawn(clean_up);
-            }
+            thread::spawn(move || clean_up(&handle, &state, url, download, cause));
         }
-        _ => {}
+        End::Nothing => {}
     }
 }
 
+/// Finds the cause, then clears the part away, and waits for both no longer than
+/// `patience`. Without an answer by then it is `known`, and a part may be there.
+/// What became of the part later comes from the channel, and only then.
+fn in_time(
+    patience: Duration,
+    known: Cause,
+    find: impl FnOnce() -> Cause + Send + 'static,
+    clear: impl FnOnce() -> Part + Send + 'static,
+) -> (Cause, Part, mpsc::Receiver<Part>) {
+    let begun = Instant::now();
+    let (tell_cause, cause) = mpsc::channel();
+    let (tell_part, part) = mpsc::channel();
+    thread::spawn(move || {
+        // While the part is there: without it a full disk has room again.
+        let _ = tell_cause.send(find());
+        let _ = tell_part.send(clear());
+    });
+    let left = || patience.saturating_sub(begun.elapsed());
+    let cause = cause.recv_timeout(left()).unwrap_or(known);
+    let now = part.recv_timeout(left()).unwrap_or(Part::Left);
+    (cause, now, part)
+}
+
 /// After a download that failed: sees to the part that arrived, and says so.
+/// Never on the main thread. Quitting does not wait for it.
 fn clean_up(
     handle: &AppHandle,
     state: &AppState,
@@ -403,15 +449,24 @@ fn clean_up(
     cause: Cause,
 ) {
     // One that never began, such as one from another site, is not looked into.
-    let look = cause == Cause::Unknown && download.is_some() && !state.is_quitting();
-    let dir = state.downloads.dir.as_deref().filter(|_| look);
-    // While the part is there: without it a full disk has room again.
-    let cause = dir.map_or(cause, cause_in);
-    let part = download.as_ref().map_or(Part::None, |d| {
-        let part = part::clear(&d.file, d.own, part::to_trash);
-        state.downloads.forget(&d.file);
+    let look = cause == Cause::Unknown && download.is_some();
+    let dir = state.downloads.dir.clone().filter(|_| look);
+    let find = move || dir.map_or(cause, |dir| cause_in(&dir));
+    let at = download.as_ref().map(|d| (d.file.clone(), d.own));
+    let for_part = state.clone();
+    let clear = move || {
+        let Some((file, own)) = at else {
+            return Part::None;
+        };
+        let part = part::clear(&file, own, |file| {
+            #[cfg(feature = "smoke")]
+            smoke::trash_is_asked();
+            !for_part.is_quitting() && part::to_trash(file)
+        });
+        for_part.downloads.forget(&file);
         part
-    });
+    };
+    let (cause, part, later) = in_time(PATIENCE, cause, find, clear);
     let message = Message {
         source,
         name: download.map_or_else(|| "The file".into(), |d| d.name),
@@ -429,15 +484,20 @@ fn clean_up(
         Part::Trashed => "; the part that arrived is in the Trash",
         Part::Left => "; a part of it may be there",
     };
-    failed(handle, state, message, &format!("{why}{left}"));
+    let said = failed(handle, state, message, &format!("{why}{left}"));
+    // The box is not changed, and there is no second one.
+    if said && later.recv() == Ok(Part::Trashed) {
+        state.log("the part of a download that failed is in the Trash now");
+    }
 }
 
 /// Notes a failed download in the log, without the file's name: a log is what
-/// people send to others. Then shows it. Past [`BOXES`] it does neither.
-fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) {
+/// people send to others. Then shows it. Past [`BOXES`] it does neither, and this
+/// is false.
+fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) -> bool {
     // Stopping its server or refusing it ends a download too, and that is no news.
     if state.is_quitting() || !may_download(&message.source, state.active_origin().as_deref()) {
-        return;
+        return false;
     }
     let now = Instant::now();
     let shown = {
@@ -452,6 +512,7 @@ fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) {
         ));
         show_next(handle, state);
     }
+    shown
 }
 
 /// Shows the next message, if none is open, and returns at once: a download
@@ -481,7 +542,7 @@ fn show_next(handle: &AppHandle, state: &AppState) {
 /// Shows the system's own message box on top of the window, and waits until it
 /// is closed. Never on the main thread.
 fn open_box(handle: &AppHandle, text: String) {
-    let (tell, told) = std::sync::mpsc::channel();
+    let (tell, told) = mpsc::channel();
     let app = handle.clone();
     let _ = handle.run_on_main_thread(move || {
         let Some(win) = main_window(&app) else { return };
@@ -709,6 +770,46 @@ mod tests {
         std::fs::write(dir.0.join("list"), "").unwrap();
         assert_eq!(is("list (12)"), "list");
         assert_eq!(is("list (a)"), "list (a)");
+    }
+
+    #[test]
+    fn a_slow_trash_does_not_hold_up_what_is_said() {
+        let patience = Duration::from_millis(300);
+        let slow = |time, part| {
+            move || {
+                thread::sleep(Duration::from_millis(time));
+                part
+            }
+        };
+        let quick = |cause| move || cause;
+        let begun = Instant::now();
+        let (cause, part, later) = in_time(
+            patience,
+            Cause::Unknown,
+            quick(Cause::Disk),
+            slow(1500, Part::Trashed),
+        );
+        assert!(begun.elapsed() < Duration::from_millis(1200));
+        assert_eq!((cause, part), (Cause::Disk, Part::Left));
+        assert_eq!(later.recv(), Ok(Part::Trashed));
+
+        // A disk that does not answer has the same time, not its own.
+        let begun = Instant::now();
+        let stuck = move || {
+            thread::sleep(Duration::from_millis(1500));
+            Cause::Disk
+        };
+        let (cause, part, _) = in_time(patience, Cause::Unknown, stuck, || Part::None);
+        assert!(begun.elapsed() < Duration::from_millis(1200));
+        assert_eq!((cause, part), (Cause::Unknown, Part::Left));
+
+        // In time it is known at once, and nothing comes later.
+        let wait = Duration::from_secs(30);
+        let (_, part, later) = in_time(wait, Cause::Unknown, quick(Cause::Unknown), || {
+            Part::Trashed
+        });
+        assert_eq!(part, Part::Trashed);
+        assert!(later.recv().is_err());
     }
 
     #[test]
