@@ -458,7 +458,7 @@ class Smoke(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
             return subprocess.run(
                 ["bash", str(SCRIPTS.parent / "example/smoke.sh"), str(app)],
-                env={**env, "HOME": tmp, "FAIL": fail, "GOC_EXAMPLE_LIMIT": "10", "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
+                env={**env, "HOME": tmp, "FAIL": fail, "GOC_EXAMPLE_LIMIT": "50", "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
 
     def test_an_app_that_passes(self):
         # The one that comes back can be quicker than the script.

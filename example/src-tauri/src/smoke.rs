@@ -854,14 +854,20 @@ fn shown_in_its_folder(file: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// What the Dock does to quit an app, or macOS when it shuts down.
+/// What the Dock does to quit an app, or macOS when it shuts down. It comes in
+/// an event of its own: done right here, in the middle of one of Tauri's, it
+/// would wait for that to end.
 #[cfg(target_os = "macos")]
 fn quit_from_the_dock(app: &AppHandle) {
+    use objc2::{msg_send, runtime::AnyObject, sel};
     let _ = app.run_on_main_thread(|| {
         let here = objc2_app_kit::NSApplication::sharedApplication(
             objc2::MainThreadMarker::new().expect("the main thread"),
         );
-        here.terminate(None);
+        let nothing = None::<&AnyObject>;
+        let _: () = unsafe {
+            msg_send![&here, performSelectorOnMainThread: sel!(terminate:), withObject: nothing, waitUntilDone: false]
+        };
     });
 }
 
