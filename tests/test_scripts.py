@@ -401,12 +401,22 @@ else
   config="$HOME/.config/$id" data="$HOME/.local/share/$id"
 fi
 mkdir -p "$config" "$data"
+# The app that comes back, as a rule after the first has gone.
+again() {
+  case "${FAIL-}" in
+    "again silent") ;;
+    "again failed, then passed") echo "smoke: FAILED: on purpose" >&2; echo "smoke: passed again" ;;
+    "again passed, then failed") echo "smoke: passed again"; echo "smoke: FAILED: on purpose" >&2 ;;
+    "again passed, then more") echo "smoke: passed again"; echo "smoke: a check" ;;
+    *) echo "smoke: passed again" ;;
+  esac
+  touch "$data/relaunched"
+}
 echo "smoke: a check"
 case "$1" in
   --smoke) printf 'stopping\nstopping\n' > "$data/example.log"
     echo '"Nobody"' > "$config/server-profiles.json"; echo 1 > "$data/local-port" ;;
-  --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log"; touch "$data/relaunched"
-    [ "${FAIL-}" = "again silent" ] || echo "smoke: passed" ;;
+  --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log" ;;
   --smoke-prepare) touch "$data/prepare-slowly" ;;
   --smoke-refused) echo stopping >> "$data/example.log"; echo rejected_profiles >> "$config/server-profiles.json" ;;
 esac
@@ -416,6 +426,10 @@ case "${FAIL-}" in
   "$1 silent") ;;
   "$1 exit") echo "smoke: passed"; exit 3 ;;
   *) echo "smoke: passed" ;;
+esac
+case "$1 ${FAIL-}" in
+  "--smoke-relaunch again early") again ;;
+  --smoke-relaunch*) (sleep 1; again) & ;;
 esac
 """
 
@@ -440,9 +454,12 @@ class Smoke(unittest.TestCase):
                 env={**env, "HOME": tmp, "FAIL": fail, "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
 
     def test_an_app_that_passes(self):
-        done = self.smoke()
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertTrue(done.stdout.endswith("smoke.sh: passed\n"))
+        # The one that comes back can be quicker than the script.
+        for order in ["", "again early"]:
+            with self.subTest(order):
+                done = self.smoke(order)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue(done.stdout.endswith("smoke.sh: passed\n"))
 
     def test_an_app_that_does_not(self):
         runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-refused"]
@@ -450,8 +467,11 @@ class Smoke(unittest.TestCase):
         for fail, why in [
             *((f"{run} failed", "a check failed") for run in runs),
             ("--smoke failed, then passed", "a check failed"),
-            *((f"{run} silent", "did not say that it passed") for run in runs if run != "--smoke-relaunch"),
-            ("again silent", "the app that came back did not say that it passed"),
+            *((f"{run} silent", "did not say that it passed") for run in runs),
+            ("again silent", "the app that came back failed: it did not say that it passed"),
+            ("again failed, then passed", "the app that came back failed: a check failed"),
+            ("again passed, then failed", "the app that came back failed: a check failed"),
+            ("again passed, then more", "the app that came back failed: it did not say that it passed"),
             ("--smoke exit", "exit code 3"),
         ]:
             with self.subTest(fail):

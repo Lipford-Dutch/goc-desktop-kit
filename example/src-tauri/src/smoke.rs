@@ -28,8 +28,8 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                 let app = app.clone();
                 thread::spawn(move || {
                     let code = match run(&Driver { app: app.clone() }) {
-                        Ok(()) => {
-                            println!("smoke: passed");
+                        Ok(passed) => {
+                            println!("smoke: {passed}");
                             0
                         }
                         Err(why) => {
@@ -109,7 +109,10 @@ impl Driver {
 const VIEW: &str = "(document.querySelector('main > section:not(.hidden)') || {}).id || null";
 const ON_SERVER: &str = "document.title === 'Example server'";
 
-fn run(d: &Driver) -> Result<(), String> {
+/// What a run says when all of it was right, for `smoke.sh`.
+const PASSED: &str = "passed";
+
+fn run(d: &Driver) -> Result<&'static str, String> {
     d.holds(
         "the bundled server starts and is shown at its first page",
         &format!(
@@ -196,10 +199,10 @@ fn run(d: &Driver) -> Result<(), String> {
     d.js("document.getElementById('btn-retry').click(); 0");
     d.holds("retry starts it again", ON_SERVER)?;
     d.until("at the same address", "location.origin", &home)?;
-    Ok(())
+    Ok(PASSED)
 }
 
-fn run_refused(d: &Driver) -> Result<(), String> {
+fn run_refused(d: &Driver) -> Result<&'static str, String> {
     d.until(
         "nothing is opened while the server in use is refused",
         VIEW,
@@ -213,12 +216,12 @@ fn run_refused(d: &Driver) -> Result<(), String> {
     )?;
     d.js("document.querySelector('.profile button').click(); 0");
     d.holds("choosing the local workspace opens it", ON_SERVER)?;
-    Ok(())
+    Ok(PASSED)
 }
 
 /// The step before the server fails, then works, then is still going on when
 /// the app quits.
-fn run_prepare(d: &Driver) -> Result<(), String> {
+fn run_prepare(d: &Driver) -> Result<&'static str, String> {
     let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
     let log = serde_json::to_string(&data.join("example.log")).map_err(|e| e.to_string())?;
     d.until("a step that fails is reported", VIEW, &"view-error".into())?;
@@ -242,18 +245,19 @@ fn run_prepare(d: &Driver) -> Result<(), String> {
         "document.getElementById('status').textContent",
         &"Getting GoC Example ready…".into(),
     )?;
-    Ok(())
+    Ok(PASSED)
 }
 
 /// The first run quits, slowly, and is opened again meanwhile. The second is
 /// the one that must follow from that, and says that it came.
-fn run_relaunch(d: &Driver) -> Result<(), String> {
+fn run_relaunch(d: &Driver) -> Result<&'static str, String> {
     d.holds("the bundled server is shown", ON_SERVER)?;
     let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
     let slow = data.join("slow");
     if slow.exists() {
         std::fs::remove_file(slow).map_err(|e| e.to_string())?;
-        return std::fs::write(data.join("relaunched"), "").map_err(|e| e.to_string());
+        std::fs::write(data.join("relaunched"), "").map_err(|e| e.to_string())?;
+        return Ok("passed again");
     }
     std::fs::write(slow, "").map_err(|e| e.to_string())?;
     let app = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -263,5 +267,5 @@ fn run_relaunch(d: &Driver) -> Result<(), String> {
             .arg("--smoke-relaunch")
             .spawn();
     });
-    Ok(())
+    Ok(PASSED)
 }
