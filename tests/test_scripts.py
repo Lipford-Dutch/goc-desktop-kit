@@ -391,5 +391,95 @@ class Publish(unittest.TestCase):
         self.assertEqual(self.did("release"), [])
 
 
+# Leaves behind what the example app does. FAIL is a run and how it goes wrong.
+FAKE_APP = r"""#!/usr/bin/env bash
+set -eu
+id=com.lipforddutch.goc-example
+if [ "$(uname -s)" = Darwin ]; then
+  config="$HOME/Library/Application Support/$id" data="$config"
+else
+  config="$HOME/.config/$id" data="$HOME/.local/share/$id"
+fi
+mkdir -p "$config" "$data"
+# The app that comes back, as a rule after the first has gone.
+again() {
+  case "${FAIL-}" in
+    "again silent") ;;
+    "again failed, then passed") echo "smoke: FAILED: on purpose" >&2; echo "smoke: passed again" ;;
+    "again passed, then failed") echo "smoke: passed again"; echo "smoke: FAILED: on purpose" >&2 ;;
+    "again passed, then more") echo "smoke: passed again"; echo "smoke: a check" ;;
+    *) echo "smoke: passed again" ;;
+  esac
+  touch "$data/relaunched"
+}
+echo "smoke: a check"
+case "$1" in
+  --smoke) printf 'stopping\nstopping\n' > "$data/example.log"
+    echo '"Nobody"' > "$config/server-profiles.json"; echo 1 > "$data/local-port" ;;
+  --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log" ;;
+  --smoke-prepare) touch "$data/prepare-slowly" ;;
+  --smoke-refused) echo stopping >> "$data/example.log"; echo rejected_profiles >> "$config/server-profiles.json" ;;
+esac
+case "${FAIL-}" in
+  "$1 failed") echo "smoke: FAILED: on purpose" >&2 ;;
+  "$1 failed, then passed") echo "smoke: FAILED: on purpose" >&2; echo "smoke: passed" ;;
+  "$1 silent") ;;
+  "$1 exit") echo "smoke: passed"; exit 3 ;;
+  *) echo "smoke: passed" ;;
+esac
+case "$1 ${FAIL-}" in
+  "--smoke-relaunch again early") again ;;
+  --smoke-relaunch*) (sleep 1; again) & ;;
+esac
+"""
+
+
+class Smoke(unittest.TestCase):
+    """example/smoke.sh must not say that an app passed which did not."""
+
+    def smoke(self, fail=""):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            app.write_text(FAKE_APP)
+            app.chmod(0o755)
+            (Path(tmp) / "resources").mkdir()
+            # None of its servers run, whatever else this computer does.
+            pgrep = Path(tmp) / "bin/pgrep"
+            pgrep.parent.mkdir()
+            pgrep.write_text("#!/bin/sh\nexit 1\n")
+            pgrep.chmod(0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
+            return subprocess.run(
+                ["bash", str(SCRIPTS.parent / "example/smoke.sh"), str(app)],
+                env={**env, "HOME": tmp, "FAIL": fail, "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
+
+    def test_an_app_that_passes(self):
+        # The one that comes back can be quicker than the script.
+        for order in ["", "again early"]:
+            with self.subTest(order):
+                done = self.smoke(order)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue(done.stdout.endswith("smoke.sh: passed\n"))
+
+    def test_an_app_that_does_not(self):
+        runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-refused"]
+        # Its exit code is 0 in all of these but the last.
+        for fail, why in [
+            *((f"{run} failed", "a check failed") for run in runs),
+            ("--smoke failed, then passed", "a check failed"),
+            *((f"{run} silent", "did not say that it passed") for run in runs),
+            ("again silent", "the app that came back failed: it did not say that it passed"),
+            ("again failed, then passed", "the app that came back failed: a check failed"),
+            ("again passed, then failed", "the app that came back failed: a check failed"),
+            ("again passed, then more", "the app that came back failed: it did not say that it passed"),
+            ("--smoke exit", "exit code 3"),
+        ]:
+            with self.subTest(fail):
+                done = self.smoke(fail)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn(why, done.stderr)
+                self.assertNotIn("smoke.sh: passed", done.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

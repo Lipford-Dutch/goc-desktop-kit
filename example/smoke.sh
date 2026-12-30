@@ -14,7 +14,8 @@ if [ -e "$config" ] || [ -e "$data" ]; then
   echo "smoke.sh: $config or $data is already there; not touching it" >&2
   exit 1
 fi
-trap 'rm -rf "$config" "$data"' EXIT
+said="$(mktemp)"
+trap 'rm -rf "$config" "$data" "$said"' EXIT
 
 running() {
   case "$(uname -s)" in
@@ -28,7 +29,29 @@ fail() {
   exit 1
 }
 
-"$app" --smoke || fail "the first run failed"
+# Runs the app. Its exit code is not enough: it is lost if the app quits while
+# its server runs. So what it says counts too, and `verdict` reads that.
+# Not through a pipe, which would wait for the app it opens again.
+start() {
+  local code=0
+  "$app" "$1" > "$said" 2>&1 || code=$?
+  cat "$said"
+  [ "$code" -eq 0 ] || fail "$2: exit code $code"
+}
+# Nothing it said is a failure, and the last thing is that it passed.
+verdict() {
+  ! grep -aq 'smoke: FAILED' "$said" || fail "$2: a check failed"
+  [ "$(checks | tail -n 1)" = "$1" ] || fail "$2: it did not say that it passed"
+}
+checks() {
+  grep -a '^smoke: ' "$said" | tr -d '\r' || true
+}
+run() {
+  start "$1" "$2"
+  verdict "smoke: passed" "$2"
+}
+
+run --smoke "the first run failed"
 ! running || fail "the server is still running after the app quit"
 # Once when it moved to another server, once when it quit, never by a kill.
 [ "$(grep -c '^stopping$' "$data/example.log")" -eq 2 ] || fail "the server was not asked to stop each time"
@@ -37,12 +60,15 @@ grep -q '"Nobody"' "$config/server-profiles.json" || fail "the added server was 
 test -s "$data/local-port" || fail "the port was not kept"
 test ! -e "$config/local-server.json" || fail "the record of the running server was left behind"
 
-# Opened again while it is quitting, it comes back once it is done.
-"$app" --smoke-relaunch || fail "the run that is opened again failed"
+# Opened again while it is quitting, it comes back once it is done. The one that
+# comes back writes to the same file, maybe before the first is read, so both
+# are judged when both are done.
+start --smoke-relaunch "the run that is opened again failed"
 for _ in $(seq 60); do
   [ ! -e "$data/relaunched" ] || break
   sleep 1
 done
+cat "$said"
 [ -e "$data/relaunched" ] || fail "opened again while quitting, the app did not come back"
 for _ in $(seq 20); do
   running || break
@@ -50,12 +76,14 @@ for _ in $(seq 20); do
 done
 ! running || fail "the server is still running after the app came back and quit"
 [ "$(grep -c '^stopping$' "$data/example.log")" -eq 4 ] || fail "the server was not asked to stop when the app was opened again"
+verdict "smoke: passed again" "the app that came back failed"
+grep -qx 'smoke: passed' <<< "$(checks)" || fail "the run that is opened again failed: it did not say that it passed"
 # Let the last of it go before the next run.
 sleep 2
 
 # The step before the server fails, works, and is under way when the app quits.
 touch "$data/prepare-badly"
-"$app" --smoke-prepare || fail "the run with a step that fails failed"
+run --smoke-prepare "the run with a step that fails failed"
 ! running || fail "the step before the server outlived the app"
 rm "$data/prepare-slowly"
 
@@ -63,7 +91,7 @@ rm "$data/prepare-slowly"
 # symlink are, so from here on it runs that way.
 if [ "$(uname -s)" = Darwin ]; then
   links="$(mktemp -d)"
-  trap 'rm -rf "$config" "$data" "$links"' EXIT
+  trap 'rm -rf "$config" "$data" "$said" "$links"' EXIT
   contents="$links/Real.app/Contents"
   mkdir -p "$contents/MacOS" "$contents/Resources"
   cp "$app" "$contents/MacOS/"
@@ -78,7 +106,7 @@ cat > "$config/server-profiles.json" <<'JSON'
 {"version": 1, "active_profile_id": "remote-old", "tray_notice_shown": true,
  "remote_profiles": [{"id": "remote-old", "name": "Old office", "url": "https://127.1"}]}
 JSON
-"$app" --smoke-refused || fail "the run with a refused server failed"
+run --smoke-refused "the run with a refused server failed"
 ! running || fail "the server is still running after the second run"
 [ "$(grep -c '^stopping$' "$data/example.log")" -eq 5 ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
