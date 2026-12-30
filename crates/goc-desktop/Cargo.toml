@@ -9,6 +9,10 @@ publish = false
 # Tauri finds a plugin's permissions by its links key.
 links = "goc-desktop"
 
+[features]
+# What the example's smoke test needs and no app does.
+smoke = []
+
 [build-dependencies]
 tauri-plugin = { version = "2", features = ["build"] }
 
@@ -43,7 +47,14 @@ windows-sys = { version = "0.61", features = [
 webview2-com = "0.39"
 windows-core = "0.62"
 
-# So that a message on the window does not keep the app from quitting. Tauri has
-# it already.
+# So that a message on the window does not keep the app from quitting, and to
+# move the part of a failed download to the Trash. Tauri has both already.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "NSError",
+  "NSFileManager",
+  "NSString",
+  "NSURL",
+  "std",
+] }

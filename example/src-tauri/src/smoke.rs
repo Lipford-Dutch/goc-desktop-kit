@@ -757,8 +757,18 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
             if boxes(d) != 0 {
                 return Err("a lost connection is reported twice".into());
             }
+            if cfg!(windows) && path == "/save-cut-tag" {
+                // The web view keeps this one, and the shell leaves it alone.
+                let part = part_of(d, &kept).ok_or("the part has gone")?;
+                log_ends(d, MAY_BE_THERE)?;
+                std::fs::remove_file(part).map_err(|e| e.to_string())?;
+            }
             nothing_left(d, &kept)?;
         }
+        // On Linux WebKit itself removes what is there, whoever put it there.
+        others_files(d, &kept)?;
+        #[cfg(windows)]
+        two_of_one_address(d, &kept)?;
     }
     Ok(())
 }
@@ -770,6 +780,163 @@ fn nothing_left(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
     }
     println!("smoke: no part of it is left, and the other files are");
     Ok(())
+}
+
+/// Both are cut off and tried again, and WebView2 does not say which is which.
+#[cfg(windows)]
+fn two_of_one_address(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    println!("smoke: waiting until there may be more boxes");
+    thread::sleep(Duration::from_secs(61));
+    for _ in 0..2 {
+        click_download(d, "/save-cut-tag")?;
+    }
+    for what in ["one of two is reported", "and the other"] {
+        eventually(what, || boxes(d) == 1)?;
+        log_ends(d, MAY_BE_THERE)?;
+        close_box(d);
+        thread::sleep(Duration::from_secs(1));
+    }
+    let files = download_files(d)?;
+    let parts: Vec<_> = files.iter().filter(|file| !kept.contains(file)).collect();
+    if boxes(d) != 0 || parts.len() != 2 {
+        return Err(format!("{} boxes, and there are {parts:?}", boxes(d)));
+    }
+    for part in parts {
+        std::fs::remove_file(part).map_err(|e| e.to_string())?;
+    }
+    // Their names are free again, as they are if nothing is held any more.
+    click_download(d, "/save-cut-tag")?;
+    eventually("the next one gets the first name", || {
+        part_of(d, kept).is_some_and(|file| file.ends_with("goc example cut off.csv"))
+    })?;
+    eventually("and is reported", || boxes(d) == 1)?;
+    close_box(d);
+    while let Some(part) = part_of(d, kept) {
+        std::fs::remove_file(part).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+const MAY_BE_THERE: &str = "a part of it may be there";
+const IN_THE_TRASH: &str = "the part that arrived is in the Trash";
+
+/// What the log says of the last failed download, as the box does.
+fn log_ends(d: &Driver, with: &str) -> Result<(), String> {
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
+    let said = |line: &&str| line.contains("a download could not be saved to");
+    match log.lines().rfind(said) {
+        Some(line) if line.trim_end().ends_with(with) => Ok(()),
+        line => Err(format!("{line:?} does not say \"{with}\"")),
+    }
+}
+
+fn part_of(d: &Driver, kept: &[std::path::PathBuf]) -> Option<std::path::PathBuf> {
+    let files = download_files(d).ok()?;
+    files.into_iter().find(|file| !kept.contains(file))
+}
+
+/// Another program saves a file at a download's name before that fails. It must
+/// not be lost.
+fn others_files(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    println!("smoke: waiting until there may be more boxes");
+    thread::sleep(Duration::from_secs(61));
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let part = || {
+        eventually("a part is there", || part_of(d, kept).is_some())?;
+        // On Windows the web view has it open for as long as a try lasts.
+        thread::sleep(Duration::from_millis(500));
+        part_of(d, kept).ok_or("the part has gone".to_string())
+    };
+    let save = |file: &std::path::Path| {
+        std::fs::write(file, OTHERS)?;
+        // Finds it again wherever it goes.
+        std::fs::File::open(file).map(|open| (file.to_owned(), open))
+    };
+
+    println!("smoke: the part is moved, and a file saved there");
+    click_download(d, "/save-cut-tag")?;
+    let file = part()?;
+    let saved = std::fs::rename(&file, data.join("moved part")).and_then(|()| save(&file));
+    others_file(d, kept, saved)?;
+
+    println!("smoke: a file is written over the part");
+    click_download(d, "/save-cut-tag")?;
+    let saved = save(&part()?);
+    others_file(d, kept, saved)?;
+
+    println!("smoke: a file comes before the web view's");
+    let (tell, told) = mpsc::channel();
+    goc_desktop::smoke::when_named(move |file| {
+        let saved = std::fs::write(file, OTHERS);
+        let open = saved.and_then(|()| std::fs::File::open(file));
+        let _ = tell.send(open.map(|open| (file.to_owned(), open)));
+    });
+    click_download(d, "/save-cut-tag")?;
+    let saved = told.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+    others_file(d, kept, saved)
+}
+
+const OTHERS: &str = "another program's file";
+
+/// Waits for the failure, and sees what became of the other program's file.
+fn others_file(
+    d: &Driver,
+    kept: &[std::path::PathBuf],
+    saved: std::io::Result<(std::path::PathBuf, std::fs::File)>,
+) -> Result<(), String> {
+    eventually("the failure is reported", || boxes(d) == 1)?;
+    close_box(d);
+    eventually("and that can be closed", || boxes(d) == 0)?;
+    match saved {
+        Err(e) => println!("smoke: the system did not let another program do that: {e}"),
+        // The shell has no code there that touches a file.
+        Ok((file, _)) if cfg!(windows) && !file.exists() => {
+            println!("smoke: WebView2 removed the other program's file");
+        }
+        Ok((file, mut open)) if !file.exists() => {
+            in_the_trash(&mut open)?;
+            log_ends(d, IN_THE_TRASH)?;
+            println!("smoke: the other program's file is in the Trash, and the box says so");
+        }
+        Ok((file, _)) => {
+            log_ends(d, MAY_BE_THERE)?;
+            let now = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            if now == OTHERS {
+                println!("smoke: the other program's file is where it was, and the box says so");
+            } else if cfg!(windows) {
+                println!("smoke: WebView2 wrote over the other program's file");
+            } else {
+                return Err(format!("the other program's file is now {now:?}"));
+            }
+        }
+    }
+    // WebView2 may have made one of its own with another name.
+    while let Some(file) = part_of(d, kept) {
+        println!("smoke: it leaves {:?}", download_name(&file));
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// The file that was opened at its old name is all there, and has a name still.
+#[cfg(unix)]
+fn in_the_trash(open: &mut std::fs::File) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let mut text = String::new();
+    std::io::Read::read_to_string(open, &mut text).map_err(|e| e.to_string())?;
+    let names = open.metadata().map_err(|e| e.to_string())?.nlink();
+    if text != OTHERS || names != 1 {
+        return Err(format!(
+            "the other program's file is gone: {names} {text:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn in_the_trash(_: &mut std::fs::File) -> Result<(), String> {
+    Err("nothing is moved here".into())
 }
 
 /// Quits while a message box is open. `smoke.sh` says how long that may take.
@@ -878,6 +1045,33 @@ fn close_box(_: &Driver) {
     }
 }
 
+/// Runs it, but does not wait for ever: macOS may be asking a person, who is not
+/// there, whether Finder may be asked.
+fn answer_of(
+    ask: &mut std::process::Command,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    use std::process::Stdio;
+    ask.stdin(Stdio::null());
+    ask.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut asked = ask.spawn().map_err(|e| e.to_string())?;
+    let deadline = Instant::now() + limit;
+    while asked.try_wait().map_err(|e| e.to_string())?.is_none() {
+        if Instant::now() > deadline {
+            let _ = asked.kill();
+            let _ = asked.wait();
+            return Err(if cfg!(target_os = "macos") {
+                "Finder did not say which file it shows. Allow the program that runs this test to control Finder, in System Settings > Privacy & Security > Automation, then run it again."
+            } else {
+                "Explorer did not say which file it shows"
+            }
+            .into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    asked.wait_with_output().map_err(|e| e.to_string())
+}
+
 /// Finder and Explorer say which file they show. Linux only opens the folder.
 fn shown_in_its_folder(file: &std::path::Path) -> Result<(), String> {
     let mut ask = if cfg!(target_os = "macos") {
@@ -896,7 +1090,7 @@ fn shown_in_its_folder(file: &std::path::Path) -> Result<(), String> {
     };
     let deadline = Instant::now() + WAIT;
     loop {
-        let out = ask.output().map_err(|e| e.to_string())?;
+        let out = answer_of(&mut ask, Duration::from_secs(20))?;
         let said = String::from_utf8_lossy(&out.stdout);
         if said.lines().any(|line| std::path::Path::new(line) == file) {
             println!("smoke: and is shown there");

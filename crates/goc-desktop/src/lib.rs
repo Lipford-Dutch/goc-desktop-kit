@@ -18,13 +18,18 @@ mod lock;
 mod menu;
 mod navigation;
 mod origin;
+mod part;
 mod resources;
 mod says;
 mod server;
 mod store;
+#[cfg(any(windows, test))]
+mod tries;
 #[cfg(windows)]
 mod win_downloads;
 
+#[cfg(feature = "smoke")]
+pub use downloads::smoke;
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
 pub use menu::{Action, Answers, Desktop, Field, FieldKind, Form, MenuItem, OnSubmit};

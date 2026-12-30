@@ -11,7 +11,7 @@ publish = false
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-goc-desktop = { path = "../../crates/goc-desktop" }
+goc-desktop = { path = "../../crates/goc-desktop", features = ["smoke"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
 

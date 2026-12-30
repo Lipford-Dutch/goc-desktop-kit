@@ -14,6 +14,7 @@
 
 use crate::app::AppState;
 use crate::downloads::{self, Cause};
+use crate::tries::Tries;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -26,18 +27,9 @@ use windows_core::{Interface, Result, HSTRING, PWSTR};
 
 type Operation = ICoreWebView2DownloadOperation;
 
-/// One that has not ended, with where it goes.
-struct Live {
-    operation: Operation,
-    /// Its earlier tries. If they are let go, WebView2 is silent about this one.
-    earlier: Vec<Operation>,
-    url: String,
-    file: PathBuf,
-}
-
 /// Owned by the handler of new downloads, and by nothing else. A handler that a
 /// download has must not own it, or the two would keep each other.
-type Lives = RefCell<Vec<Live>>;
+type Lives = RefCell<Tries<Operation>>;
 
 /// If this cannot be done, the end is heard from wry, as far as wry knows it.
 pub fn watch(window: &WebviewWindow, state: &AppState) -> tauri::Result<()> {
@@ -76,44 +68,44 @@ fn started(
     lives: &Rc<Lives>,
     args: &ICoreWebView2DownloadStartingEventArgs,
 ) -> Result<()> {
-    let mut cancelled = Default::default();
     // SAFETY: WebView2 calls this on its thread, and `args` is good until it
-    // returns. `cancelled` is written before the call returns.
-    unsafe { args.Cancel(&mut cancelled)? };
-    if cancelled.as_bool() {
-        return Ok(());
-    }
-    // SAFETY: as above. What comes back is an owner of its own.
+    // returns. What comes back is an owner of its own.
     let operation = unsafe { args.DownloadOperation()? };
     // SAFETY: this thread, `operation` is held here, and `to` is `text`'s own.
     let url = text(|to| unsafe { operation.Uri(to) })?;
-    // SAFETY: as for `Cancel`, and `to` is `text`'s own.
-    let file = text(|to| unsafe { args.ResultFilePath(to) })?;
-    let mut file = PathBuf::from(file);
+    // After a lost connection WebView2 tries again by itself. That is a new
+    // operation, which has the reason from the start.
+    let again = reason(&operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
 
-    let mut earlier = Vec::new();
-    // WebView2 tries again: this is a new operation for the same file. The old
-    // one never ends, but shows why it was interrupted.
-    if reason(&operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
-        let first = interrupted(&mut lives.borrow_mut(), &url);
-        if let Some(first) = first {
-            if state.downloads.goes_on(&first.file, &file) {
-                let path = HSTRING::from(first.file.as_path());
-                // SAFETY: as for `Cancel`. WebView2 copies the path.
-                unsafe { args.SetResultFilePath(&path)? };
-                file = first.file;
-            }
-            earlier = first.earlier;
-            earlier.push(first.operation);
+    let mut cancelled = Default::default();
+    // SAFETY: as for `DownloadOperation`. `cancelled` is written before the call
+    // returns.
+    unsafe { args.Cancel(&mut cancelled)? };
+    if cancelled.as_bool() {
+        if again {
+            // Either the window has moved to another server, or the person was
+            // told just now why it cannot go on.
+            let unused = lives.borrow_mut().refused(&url);
+            state.downloads.release(&unused);
         }
+        return Ok(());
     }
 
-    lives.borrow_mut().push(Live {
-        operation: operation.clone(),
-        earlier,
-        url: url.clone(),
-        file,
-    });
+    // SAFETY: as for `DownloadOperation`, and `to` is `text`'s own.
+    let file = text(|to| unsafe { args.ResultFilePath(to) })?;
+    let mut file = PathBuf::from(file);
+    if again {
+        let first = lives.borrow_mut().first_file(&url);
+        if let Some(first) = first.filter(|first| state.downloads.goes_on(first, &file)) {
+            let path = HSTRING::from(first.as_path());
+            // SAFETY: as for `DownloadOperation`. WebView2 copies the path.
+            unsafe { args.SetResultFilePath(&path)? };
+            file = first;
+        }
+    }
+    let held = operation.clone();
+    lives.borrow_mut().begun(&url, held, &file, again);
+
     let (handle, state, lives) = (handle.clone(), state.clone(), Rc::downgrade(lives));
     let changed = StateChangedEventHandler::create(Box::new(move |operation, _| {
         operation.map_or(Ok(()), |o| ended(&handle, &state, &lives, &o, &url))
@@ -121,17 +113,6 @@ fn started(
     // SAFETY: this thread, and `operation` is held here and in `lives`. It counts
     // itself as an owner of the handler, and lets go when it goes itself.
     unsafe { operation.add_StateChanged(&changed, &mut 0) }
-}
-
-/// Takes out the one download of `url` that was interrupted. With two it may be
-/// either, so the new one keeps a name of its own.
-fn interrupted(lives: &mut Vec<Live>, url: &str) -> Option<Live> {
-    let is = |live: &Live| {
-        live.url == url && reason(&live.operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE
-    };
-    let at = lives.iter().position(is)?;
-    let other = lives[at + 1..].iter().any(is);
-    (!other).then(|| lives.remove(at))
 }
 
 fn ended(
@@ -149,15 +130,15 @@ fn ended(
         return Ok(());
     }
     // None once the window has gone.
-    let live = lives.upgrade().and_then(|lives| {
-        let mut lives = lives.borrow_mut();
-        let at = lives.iter().position(|live| live.operation == *operation);
-        at.map(|at| lives.remove(at))
-    });
-    if let (Some(live), Ok(url)) = (live, Url::parse(url)) {
+    let ended = lives
+        .upgrade()
+        .and_then(|lives| lives.borrow_mut().ended(operation));
+    if let (Some((file, unused)), Ok(url)) = (ended, Url::parse(url)) {
         let success = now == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
         let cause = cause(reason(operation));
-        downloads::finished(handle, state, &url, Some(&live.file), success, cause);
+        downloads::finished(handle, state, &url, Some(&file), success, cause);
+        let unused: Vec<_> = unused.into_iter().filter(|name| *name != file).collect();
+        state.downloads.release(&unused);
     }
     Ok(())
 }

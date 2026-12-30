@@ -12,7 +12,9 @@ a window. That part is the same in all six, so it lives here once:
 - **`.github/workflows/release-desktop.yml`**: a reusable workflow that builds,
   signs, notarizes, checks and publishes an app's installers.
 - **`example/`**: a small app that uses both. CI builds and runs it on macOS,
-  Windows and Linux.
+  Windows and Linux. Its smoke test (`example/smoke.sh`) needs a Mac to let the
+  program that runs it, such as Terminal, control Finder: System Settings >
+  Privacy & Security > Automation. macOS asks the first time.
 
 The window only ever shows the launcher and the server in use. A link to another
 site opens in the browser, unless the app narrows that to links that ask for a

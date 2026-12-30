@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -489,6 +490,22 @@ class Smoke(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(why, done.stderr)
                 self.assertNotIn("smoke.sh: passed", done.stdout)
+
+
+class SharedPackages(unittest.TestCase):
+    def test_there_is_one_copy_of_what_tauri_has_too(self):
+        for lock in ["Cargo.lock", "example/src-tauri/Cargo.lock"]:
+            packages = tomllib.loads((SCRIPTS.parent / lock).read_text())["package"]
+            names = [package["name"] for package in packages]
+            for name in [
+                "objc2",
+                "objc2-app-kit",
+                "objc2-foundation",
+                "webview2-com",
+                "windows-core",
+            ]:
+                with self.subTest(lock=lock, name=name):
+                    self.assertEqual(names.count(name), 1)
 
 
 if __name__ == "__main__":
