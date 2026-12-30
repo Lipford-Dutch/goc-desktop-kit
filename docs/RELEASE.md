@@ -69,6 +69,15 @@ that it answers, stops it and starts it again. An app with background jobs stops
 the server in the middle of one and checks that the next start finishes it.
 `example/boot-check.sh` does. It must not write to the folder it is given.
 
+And `desktop/server-version.sh`, which gets the same folder and prints the
+version of the server in it: the label that the stage action was given.
+`example/server-version.sh` does.
+
+**No cache may bring back an output folder:** not `target`, not the bundle folder
+in it, not the app's `resources`. An installer of the last release would be there
+beside the new one. The kit has no cache, and stops if `target` is there after
+the stage action.
+
 An app whose server compiles code as it runs, or loads extensions, as Ruby and
 Elixir do, also passes `entitlements`: the path of a plist in the app. Every
 program in the Mac app is signed with it, and no library. The kit accepts
@@ -124,12 +133,21 @@ older one a repeated run could leave the release a draft
   before anything is uploaded if it is moved after that.
 - **A release that is there already** only gets these five files. Its own files,
   notes, title and "Latest" mark stay as they are.
+- **The version inside** every installer must be the one being built, or the run
+  fails, a dry run too: the installer's own, the desktop program's, and the
+  bundled server's. A program made with the kit's shell crate is asked with
+  `--version`, so the crate and the workflow must be from the same kit. An
+  AppImage has no version of its own; its program must be the one in the `.deb`.
+  The summary of each check job lists what was found.
 - **The checks** open each installer, fail if a program in it links to a library
   that is neither in it nor part of the system, and run the app's boot check
   from it. On macOS that runs with Homebrew's folders unreadable, because a
   library the server opens by its path is not in any list of links. On Windows a
   library opened that way is found only if the boot check makes the server use
   it.
+
+`actionlint` 1.7.12 does not know `queue` under `concurrency`, nor
+`job.workflow_sha`, and complains about both. GitHub has them.
 
 ## Proving a change
 

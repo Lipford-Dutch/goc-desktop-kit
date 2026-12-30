@@ -8,4 +8,6 @@ runs:
   using: composite
   steps:
     - shell: bash
+      env:
+        LABEL: ${{ inputs.label }}
       run: bash example/stage.sh

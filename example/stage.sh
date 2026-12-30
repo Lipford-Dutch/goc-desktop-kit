@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds the example's server into the app's resources.
+# Builds the example's server into the app's resources. LABEL is the version it
+# says it is: a tag, or dev-<commit>.
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p src-tauri/resources/bin
@@ -12,4 +13,4 @@ case "$(uname -s)" in
     ;;
   *) out=src-tauri/resources/bin/goc-example-server ;;
 esac
-rustc --edition 2021 -O ${flags[@]+"${flags[@]}"} -o "$out" server.rs
+GOC_EXAMPLE_VERSION="${LABEL:-dev}" rustc --edition 2021 -O ${flags[@]+"${flags[@]}"} -o "$out" server.rs

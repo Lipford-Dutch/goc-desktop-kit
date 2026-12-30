@@ -198,6 +198,90 @@ mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s 
             self.assertNotEqual(done.returncode, 0)
 
 
+@unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+class VersionInside(unittest.TestCase):
+    """check-installers.sh with stand-ins for installers. Every version in one can
+    be set, and is 1.2.3 otherwise; the server's is the tag."""
+
+    PROGRAM = """printf '#!/bin/sh\\n[ "$1" = --version ] && echo "${PROGRAM-1.2.3}"\\n' > "%s"; chmod +x "%s" """
+    TOOLS = Compare.TOOLS | {
+        "timeout": 'shift; exec "$@"',
+        # The checks of links and of entitlements have tests of their own.
+        "python3": f'case "$1" in *list_files.py) exec {sys.executable} "$@" ;; *same_build.py) exit "${{OTHER_BUILD-0}}" ;; esac',
+        "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr/bin"; ' + PROGRAM % (("$3/usr/bin/app",) * 2)
+        + '; elif [ $# -eq 3 ]; then echo "${DEB-1.2.3}"; else echo "Package: app"; fi',
+        "hdiutil": """[ "$1" = attach ] || exit 0
+while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
+mkdir -p "$m/App.app/Contents/MacOS"; ln -s /Applications "$m/Applications"
+""" + PROGRAM % (("$m/App.app/Contents/MacOS/app",) * 2),
+        "plutil": """case "$2" in
+CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;; *) echo app ;; esac""",
+        "sandbox-exec": "exit 0",
+        "pwsh": 'mkdir -p "$TARGET"; touch "$TARGET/uninstall.exe"; ' + PROGRAM % (("$TARGET/app.exe",) * 2)
+        + """; printf 'version installer: %s\\r\\nversion program: %s\\r\\n' "${INSTALLER-1.2.3}" "${INSTALLED-1.2.3}" """,
+    }
+
+    def check(self, system, own_shell=False, **versions):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env = Compare.tools(self, tmp / "tools", system) | versions
+            (tmp / "dist").mkdir()
+            files = {"Linux": ["App.deb", "App.AppImage"], "Darwin": ["App.dmg"], "MINGW64_NT": ["App-setup.exe"]}
+            for name in files[system]:
+                (tmp / "dist" / name).write_text(
+                    "#!/bin/sh\nmkdir -p squashfs-root/usr/bin\n" + self.PROGRAM % (("squashfs-root/usr/bin/app",) * 2))
+            (tmp / "boot.sh").write_text("exit 0\n")
+            (tmp / "server.sh").write_text('echo "${SERVER-v1.2.3}"\n')
+            (tmp / "Cargo.lock").write_text('[[package]]\nname = "%s"\n' % ("own" if own_shell else "goc-desktop"))
+            env |= {
+                "VERSION": "1.2.3", "LABEL": "v1.2.3", "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
+                "BOOT_CHECK": str(tmp / "boot.sh"), "SERVER_VERSION": str(tmp / "server.sh"),
+                "LOCK": str(tmp / "Cargo.lock"), "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+            }
+            done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
+                                  env=env, capture_output=True, text=True, check=False)
+            summary = tmp / "summary"
+            return done.returncode, done.stderr, summary.read_text() if summary.exists() else ""
+
+    def test_what_is_inside_is_listed(self):
+        for system, count in (("Linux", 5), ("Darwin", 4), ("MINGW64_NT", 4)):
+            with self.subTest(system):
+                code, error, summary = self.check(system)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(len(re.findall(r"(?m)^- .*: \*\*v?1\.2\.3\*\*$", summary)), count, summary)
+
+    def test_another_version_inside_is_refused(self):
+        for system, what in (
+            ("Linux", "DEB"), ("Linux", "PROGRAM"), ("Linux", "SERVER"),
+            ("Darwin", "SHORT"), ("Darwin", "BUILD"), ("Darwin", "PROGRAM"), ("Darwin", "SERVER"),
+            ("MINGW64_NT", "INSTALLER"), ("MINGW64_NT", "INSTALLED"), ("MINGW64_NT", "PROGRAM"),
+            ("MINGW64_NT", "SERVER"),
+        ):
+            for version in ("1.2.2", ""):
+                with self.subTest(system, what=what, version=version):
+                    code, error, _ = self.check(system, **{what: version})
+                    self.assertNotEqual(code, 0)
+                    self.assertRegex(error, f"is version '{version}', not v?1.2.3")
+        self.assertNotEqual(self.check("Linux", OTHER_BUILD="1")[0], 0)
+
+    def test_an_app_with_its_own_shell_is_not_started(self):
+        for system in ("Linux", "Darwin", "MINGW64_NT"):
+            self.assertEqual(self.check(system, own_shell=True, PROGRAM="a window")[0], 0)
+
+    @unittest.skipUnless(shutil.which("objcopy") and sys.platform == "linux", "needs programs of Linux")
+    def test_the_programs_of_one_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            ls = Path(shutil.which("ls")).resolve()
+            for made_from, code in ((ls, 0), (Path(sys.executable).resolve(), 1)):
+                shutil.copy(ls, first)
+                (Path(tmp) / "note").write_text("packed")
+                subprocess.run(["objcopy", "--add-section", f".note.packed={tmp}/note", made_from, second], check=True)
+                done = subprocess.run([sys.executable, SCRIPTS / "same_build.py", first, second],
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(done.returncode, code, done.stderr)
+
+
 class ResolveRelease(unittest.TestCase):
     def resolve(self, **env):
         with tempfile.TemporaryDirectory() as tmp:

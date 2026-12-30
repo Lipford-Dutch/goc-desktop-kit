@@ -12,6 +12,7 @@ if ($env:SIGNED -eq "true" -and $sig.Status -ne "Valid") {
   throw "The installer's signature is $($sig.Status): $($sig.StatusMessage)"
 }
 "signature installer: $($sig.Status) $($sig.SignerCertificate.Subject)"
+"version installer: $("$((Get-Item $env:EXE).VersionInfo.ProductVersion)".Trim())"
 
 # /D must be last and is never quoted.
 $run = Start-Process -FilePath $env:EXE -ArgumentList "/S", "/D=$($env:TARGET)" -Wait -PassThru
@@ -19,10 +20,7 @@ if ($run.ExitCode -ne 0) { throw "The installer ended with $($run.ExitCode)" }
 
 $programs = @(Get-ChildItem -Path $env:TARGET -Filter *.exe | Where-Object Name -ne "uninstall.exe")
 if ($programs.Count -ne 1) { throw "Expected one program, found $($programs.Count)" }
-$version = $programs[0].VersionInfo.ProductVersion
-if ($env:VERSION -and $version -ne $env:VERSION) {
-  throw "$($programs[0].Name) is version $version, not $($env:VERSION)"
-}
+"version program: $("$($programs[0].VersionInfo.ProductVersion)".Trim())"
 Describe-Signature $programs[0].FullName
 
 # Where updates find the installed app: these names must never change.

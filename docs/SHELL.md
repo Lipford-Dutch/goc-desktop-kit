@@ -23,6 +23,9 @@ app. `example/` is the smallest app that uses it.
 a Mac opens the app through a symlink. A build copies the same files next to the
 program it makes, so there is nowhere else to look.
 
+Started with `--version`, the program prints its version and ends without a
+window. The release workflow asks every installer's program that way.
+
 A server is asked to stop in one of three ways, and killed if it has not stopped
 in the time the app gives:
 
