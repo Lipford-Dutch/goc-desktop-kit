@@ -57,6 +57,31 @@ not write either down for the server.
 - If it does not end with exit code 0, or not in time, the server does not start.
   The window says so, with the full path of the log, and Retry does it again.
 
+### Items of the app's own in the menu
+
+`Shell::menu` is a list of them. They are one group in the Workspace menu, below
+Reload, in the app's order. The app gives every word; the shell adds none.
+
+- `Action::Run` runs the app's own code on a thread of its own, once at a time.
+- `Action::Form` asks for something first. The app gives the words, the fields
+  and what to do with the answers, and the launcher draws it. Closing it goes
+  back to the page it was opened from. A server that is still starting goes on
+  behind it.
+- `Desktop::show_item` and `hide_item` add, change and take away an item while
+  the app runs, always at the same place. `MenuItem::hidden` leaves it out until
+  then, and `at_top` is for news about the app, such as an update: below About on
+  a Mac, first in the Workspace menu elsewhere. `Desktop::of` gives an app's
+  plugin what it needs for this.
+
+What a person types in a form goes to the app's own code and nowhere else:
+
+- The launcher's page sends the answers and not which form they are for. The
+  shell knows which one the person opened.
+- Answers that are not for exactly the fields of that form are refused before
+  the app sees them.
+- A server's page is refused the command, as it is all of them.
+- The page gets back only the text the app returns, and shows it as text.
+
 ### What a server must not do
 
 The shell knows that a server is alive by a file the server inherits, and ends

@@ -78,6 +78,21 @@
 
       <p class="footnote meta">Enter the address only, starting with https:// (<span id="http-hosts">http:// works for localhost, 127.0.0.1 and [::1]</span>). The app never stores passwords: sign in on the server's own page.</p>
     </section>
+
+    <!-- A form of the app's own. The app gives every word; the script fills it in -->
+    <section id="view-form" class="hidden">
+      <h1 id="app-form-title"></h1>
+      <p id="app-form-text" class="lede"></p>
+      <form id="app-form" novalidate>
+        <div id="app-form-fields"></div>
+        <p id="app-form-error" class="form-error hidden" role="alert"></p>
+        <p id="app-form-done" class="notice hidden" role="status"></p>
+        <div class="actions">
+          <button id="btn-app-form-submit" class="primary" type="submit"></button>
+          <button id="btn-app-form-close" class="quiet" type="button"></button>
+        </div>
+      </form>
+    </section>
   </main>
 
   <script id="copy" type="application/json">{{copy}}</script>

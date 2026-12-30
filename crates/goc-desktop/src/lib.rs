@@ -14,6 +14,7 @@ mod app;
 mod files;
 mod launcher;
 mod lock;
+mod menu;
 mod navigation;
 mod origin;
 mod resources;
@@ -22,6 +23,7 @@ mod store;
 
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
+pub use menu::{Action, Answers, Desktop, Field, FieldKind, Form, MenuItem, OnSubmit};
 pub use navigation::OutsideLinks;
 pub use origin::HttpPolicy;
 pub use resources::Resources;
@@ -37,6 +39,8 @@ pub struct Shell {
     /// In the data folder; it may be in a folder of its own there.
     pub log_file: &'static str,
     pub server: Box<dyn LocalServer>,
+    /// Items of the app's own in the menu.
+    pub menu: Vec<MenuItem>,
     /// For what only this app has: plugins and commands of its own.
     pub extend: fn(tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry>,
 }
@@ -57,6 +61,7 @@ impl Shell {
             port_file,
             log_file,
             server: Box::new(server),
+            menu: Vec::new(),
             extend: |builder| builder,
         }
     }

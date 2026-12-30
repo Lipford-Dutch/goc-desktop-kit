@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-close-form"
+description = "Enables the close_form command without any pre-configured scope."
+commands.allow = ["close_form"]
+
+[[permission]]
+identifier = "deny-close-form"
+description = "Denies the close_form command without any pre-configured scope."
+commands.deny = ["close_form"]

@@ -12,6 +12,10 @@
   // The person opened the list, so nothing but their own choice closes it.
   var switching = new URLSearchParams(window.location.search).get("view") === "switcher";
   var editingId = null;
+  // The app's form that is drawn, by its serial, and its inputs by field.
+  var drawnForm = null;
+  var answers = [];
+  var sending = false;
 
   function $(id) { return document.getElementById(id); }
   var form = $("remote-form");
@@ -42,7 +46,9 @@
     if (!switching && state.phase === "connecting") view = "connecting";
     if (!switching && state.phase === "failed") view = "error";
 
-    ["connecting", "error", "switcher"].forEach(function (v) { show($("view-" + v), v === view); });
+    if (state.form) view = "form";
+
+    ["connecting", "error", "switcher", "form"].forEach(function (v) { show($("view-" + v), v === view); });
     $("panel").classList.toggle("wide", view === "switcher");
     show($("btn-return"), view === "switcher" && state.can_return);
     $("btn-return").textContent = "Back to " + profile.name;
@@ -59,6 +65,66 @@
       $("http-hosts").textContent = "http:// works for this computer, private networks and Tailscale";
     }
     renderList();
+    renderForm(state.form);
+  }
+
+  // Only when another one opens: news from the shell must not empty it.
+  function renderForm(form) {
+    if (!form || form.serial === drawnForm) return;
+    drawnForm = form.serial;
+    $("app-form-title").textContent = form.title;
+    message($("app-form-text"), form.text);
+    message($("app-form-error"), "");
+    message($("app-form-done"), "");
+    $("btn-app-form-submit").textContent = form.submit;
+    $("btn-app-form-close").textContent = form.cancel;
+    var fields = $("app-form-fields");
+    fields.textContent = "";
+    answers = form.fields.map(function (field, i) {
+      var box = line("field", "");
+      var label = document.createElement("label");
+      label.htmlFor = "app-form-field-" + i;
+      label.textContent = field.label;
+      var input = document.createElement("input");
+      input.id = label.htmlFor;
+      input.type = field.kind;
+      input.autocomplete = field.kind === "password" ? "new-password" : "off";
+      input.spellcheck = false;
+      box.appendChild(label);
+      box.appendChild(input);
+      fields.appendChild(box);
+      return { id: field.id, input: input, secret: field.kind === "password" };
+    });
+    if (answers.length) answers[0].input.focus();
+  }
+
+  function sendForm() {
+    if (sending) return;
+    sending = true;
+    var form = state.form;
+    var given = {};
+    answers.forEach(function (a) { given[a.id] = a.input.value; });
+    var submit = $("btn-app-form-submit");
+    submit.disabled = true;
+    submit.textContent = form.busy;
+    message($("app-form-error"), "");
+    message($("app-form-done"), "");
+    call("submit_form", { answers: given }).then(function (text) {
+      answers.forEach(function (a) { if (a.secret) a.input.value = ""; });
+      message($("app-form-done"), text);
+      $("btn-app-form-close").textContent = form.close;
+    }, function (err) {
+      message($("app-form-error"), err);
+    }).then(function () {
+      sending = false;
+      submit.disabled = false;
+      submit.textContent = form.submit;
+    });
+  }
+
+  function closeAppForm() {
+    answers.forEach(function (a) { a.input.value = ""; });
+    return run("close_form", {}, function (err) { message($("app-form-error"), err); });
   }
 
   function button(label, className, onClick) {
@@ -236,8 +302,17 @@
     e.preventDefault();
     save(true);
   });
+  $("app-form").addEventListener("submit", function (e) {
+    e.preventDefault();
+    sendForm();
+  });
+  $("btn-app-form-close").addEventListener("click", closeAppForm);
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Escape") return;
+    if (state && state.form) {
+      closeAppForm();
+      return;
+    }
     if (!form.classList.contains("hidden")) closeForm();
     else if (state && state.can_return && !$("view-switcher").classList.contains("hidden")) returnToActive();
   });

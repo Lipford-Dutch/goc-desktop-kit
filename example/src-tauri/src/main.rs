@@ -3,7 +3,8 @@
 mod smoke;
 
 use goc_desktop::{
-    Launch, LocalServer, Look, OutsideLinks, PortFile, Preparation, Shell, StartContext, StopMethod,
+    Action, Field, FieldKind, Form, Launch, LocalServer, Look, MenuItem, OutsideLinks, PortFile,
+    Preparation, Shell, StartContext, StopMethod,
 };
 use std::process::Command;
 use std::time::Duration;
@@ -56,6 +57,44 @@ fn example_greeting() -> &'static str {
     "hello"
 }
 
+/// Items of the app's own: one that does something at once, one that asks for
+/// something first, and one that is only there when there is news.
+fn menu() -> Vec<MenuItem> {
+    let field = |id, label, kind| Field { id, label, kind };
+    let form = Form {
+        title: "Name the example",
+        text: "This form is the app's own. The shell draws it.",
+        fields: vec![
+            field("name", "Name", FieldKind::Text),
+            field("secret", "Secret", FieldKind::Password),
+        ],
+        submit: "Save it",
+        busy: "Saving…",
+        cancel: "Never mind",
+        close: "Done",
+        on_submit: Box::new(|desktop, answers| {
+            let (name, secret) = (answers.get("name"), answers.get("secret"));
+            if secret.is_empty() {
+                return Err("Enter a secret.".into());
+            }
+            std::fs::write(desktop.data_dir().join("named"), format!("{name}/{secret}"))
+                .map_err(|e| e.to_string())?;
+            Ok(format!("Saved for <b>{name}</b>."))
+        }),
+    };
+    let greet = |desktop: &goc_desktop::Desktop| {
+        let port = desktop.local_port().unwrap_or_default();
+        let _ = std::fs::write(desktop.data_dir().join("greeted"), port.to_string());
+    };
+    vec![
+        MenuItem::new("greet", "Greet", Action::Run(Box::new(greet))),
+        MenuItem::new("name", "Name the example…", Action::Form(form)),
+        MenuItem::new("news", "", Action::Run(Box::new(|_| {})))
+            .at_top()
+            .hidden(),
+    ]
+}
+
 fn main() {
     let look = Look {
         name: "GoC Example",
@@ -69,6 +108,7 @@ fn main() {
     let mut shell = Shell::new(look, ExampleServer, port_file, "example.log");
     // Its server's page tries to leave by itself, which must do nothing.
     shell.links = OutsideLinks::NewWindow;
+    shell.menu = menu();
     shell.extend = |builder| {
         builder
             .invoke_handler(tauri::generate_handler![example_greeting])

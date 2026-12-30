@@ -9,6 +9,8 @@ const COMMANDS: &[&str] = &[
     "remove_server",
     "open_switcher",
     "return_to_active",
+    "submit_form",
+    "close_form",
 ];
 
 fn main() {
