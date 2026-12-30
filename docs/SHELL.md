@@ -54,6 +54,8 @@ what it leaves behind through its process group.
   `http://` where the app's policy allows it: always `localhost`, `127.0.0.1`
   and `[::1]`, and private networks if the app says so. One an older version
   accepted and this one refuses is listed, to edit or remove, and never opened.
+  A name typed with another full stop, such as `。`, is refused with a hint to
+  use a period.
 - **The window** shows the launcher and the server in use, nothing else. A link
   that asks for a new window opens in the browser if it is a web address on
   another site. So do an ordinary link and a redirect, such as one to sign in at
