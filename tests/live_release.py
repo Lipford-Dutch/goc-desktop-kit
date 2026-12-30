@@ -52,6 +52,14 @@ class Resolve(unittest.TestCase):
                 for pushed in (True, False):
                     self.assertEqual(rehearse.resolve(repo, tag, pushed), sha)
 
+    def test_a_tag_that_was_not_moved_may_be_signed(self):
+        script = Path(publish.__file__).with_name("check-tag.sh")
+        for repo, tag, _, sha in TAGS:
+            for commit, code in ((sha, 0), ("b" * 40, 1)):
+                env = os.environ | {"GITHUB_REPOSITORY": repo, "TAG": tag, "SHA": commit}
+                run = publish.subprocess.run(["bash", script], env=env, capture_output=True, text=True, check=False)
+                self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+
     def test_a_tag_that_is_not_there_is_refused(self):
         with self.assertRaisesRegex(publish.Refused, "There is no tag v99.0.0."):
             rehearse.resolve(TAGS[1][0], "v99.0.0", False)

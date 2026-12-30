@@ -80,9 +80,9 @@ archives or `.dSYM` folders deletes them in its stage action, or Apple refuses
 the unsigned programs inside them.
 
 `wait_for_release` is for an app whose release is made by another of its
-workflows. Without it the kit makes the release itself. **Do not release an app
-that way yet:** if the upload breaks off and the run is repeated, the release
-stays a draft and nobody is told
+workflows. Without it the kit makes the release itself. That needs a kit from
+[#37](https://github.com/Lipford-Dutch/goc-desktop-kit/pull/37) or later; with an
+older one a repeated run could leave the release a draft
 ([#35](https://github.com/Lipford-Dutch/goc-desktop-kit/issues/35)).
 
 ## What it does
@@ -113,6 +113,15 @@ stays a draft and nobody is told
   upload broke off, use "Re-run failed jobs" on that run: it has the same files,
   skips those that are up and adds the rest. A new run signs new files, and is
   refused if one of the names is taken.
+- **A release that the kit makes** is a draft until all five files are on it. If
+  the run breaks off before that, "Re-run failed jobs" finishes and publishes
+  it. The kit knows its own draft by a hidden line in the notes that names the
+  commit, and by who made it. The line is gone when the release is out. To hold
+  the release back, take the line out of the draft's notes. Any other draft gets
+  the files and stays a draft, and the run warns that a person has to publish it.
+- **One publish job per tag runs at a time**; others wait their turn.
+- **A tag that is moved during a run** ends it before anything is signed, or
+  before anything is uploaded if it is moved after that.
 - **A release that is there already** only gets these five files. Its own files,
   notes, title and "Latest" mark stay as they are.
 - **The checks** open each installer, fail if a program in it links to a library

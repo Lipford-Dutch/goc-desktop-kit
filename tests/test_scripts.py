@@ -2,6 +2,7 @@
 
 import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -228,6 +229,23 @@ class ResolveRelease(unittest.TestCase):
                 return None
             return dict(l.split("=", 1) for l in (tmp / "out").read_text().splitlines())
 
+    def test_a_tag_that_was_moved_or_is_gone_is_not_signed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = Path(tmp) / "gh"
+            for tag, answer, code, says in (
+                ("v1.2.3", f"echo {SHA}", 0, "still names"),
+                ("v1.2.3", f"echo {'b' * 40}", 1, "was moved while this ran"),
+                ("v1.2.3", "exit 1", 1, "no tag v1.2.3 any more"),
+                ("", "exit 1", 0, "a dry run"),
+            ):
+                gh.write_text(f'#!/bin/sh\n[ "$2" = repos/o/r/commits/refs/tags/{tag} ] || exit 2\n{answer}\n')
+                gh.chmod(0o755)
+                run = subprocess.run(["bash", SCRIPTS / "check-tag.sh"], capture_output=True, text=True, check=False,
+                                     env={"PATH": f"{tmp}:{os.environ['PATH']}", "GITHUB_REPOSITORY": "o/r",
+                                          "TAG": tag, "SHA": SHA})
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertIn(says, run.stdout + run.stderr)
+
     def test_a_named_tag_is_what_gets_built_not_the_branch(self):
         out = self.resolve(INPUT_TAG="v1.2.3")
         self.assertEqual(out, {"sha": SHA, "tag": "v1.2.3", "label": "v1.2.3", "signed": "true"})
@@ -369,7 +387,8 @@ class Publish(unittest.TestCase):
         self.names = publish.expected_names("App", "v1.2.3")
         for name in self.names:
             (self.folder / name).write_text(name)
-        self.calls, self.releases, self.tag_sha, self.runs = [], [], SHA, []
+        self.calls, self.releases, self.tag_sha, self.runs, self.breaks = [], [], SHA, [], None
+        self.meanwhile = lambda: None  # What a person does while the files go up.
         self.env = {
             "GITHUB_REPOSITORY": "o/r", "TAG": "v1.2.3", "SHA": SHA, "PRODUCT": "App",
             "PREFIX": "App", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml",
@@ -384,14 +403,38 @@ class Publish(unittest.TestCase):
             return json.dumps({"workflow_runs": self.runs})
         if "releases?per_page" in line:
             return json.dumps([self.releases])
-        if args[:2] == ("release", "create"):
-            self.releases.append({"tag_name": "v1.2.3", "draft": True, "assets": []})
+        if args[0] == "release":
+            if self.breaks and args[1] == self.breaks:
+                self.breaks = None
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="connection reset")
+            self.release(args)
+            if args[1] == "upload":
+                self.meanwhile()
         return ""
 
+    def release(self, args):
+        """What GitHub does with it. Notes are those given, then its own."""
+        if args[1] == "create":
+            notes = args[args.index("--notes") + 1] + "\r\n\r\n## What's Changed\r\n* All of it"
+            self.releases.append({"tag_name": "v1.2.3", "draft": True, "assets": [], "body": notes,
+                                  "author": {"login": "github-actions[bot]"}})
+        elif args[1] == "upload":
+            for file in args:
+                if file.startswith(str(self.folder)):
+                    digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
+                    self.releases[0]["assets"].append({
+                        "id": 1, "name": Path(file).name, "state": "uploaded", "digest": f"sha256:{digest}"})
+        elif args[1] == "edit":
+            self.releases[0] |= {"draft": "--draft=false" not in args, "body": args[args.index("--notes") + 1]}
+
     def publish(self, sleep=None):
-        with mock.patch.object(publish, "gh", self.gh), mock.patch.dict(os.environ, self.env), \
+        """Returns what it said."""
+        said = io.StringIO()
+        (self.folder / "App-v1.2.3-desktop-checksums.txt").unlink(missing_ok=True)
+        with contextlib.redirect_stdout(said), mock.patch.object(publish, "gh", self.gh), mock.patch.dict(os.environ, self.env), \
                 mock.patch.object(publish.time, "sleep", sleep or mock.Mock()):
             publish.main(self.folder)
+        return said.getvalue()
 
     def did(self, *start):
         return [c for c in self.calls if c[: len(start)] == start]
@@ -404,6 +447,79 @@ class Publish(unittest.TestCase):
         uploaded = self.did("release", "upload")[0]
         self.assertEqual(sum(a.startswith(str(self.folder)) for a in uploaded), 5)
         self.assertNotIn("--clobber", uploaded)
+        self.assertEqual(self.releases[0]["body"], "## What's Changed\n* All of it")
+
+    def test_a_run_that_broke_off_is_finished_by_the_next(self):
+        # While uploading, with some files there or none, and while publishing.
+        for breaks, there in (("upload", 0), ("upload", 2), ("edit", 5)):
+            with self.subTest(breaks=breaks, there=there):
+                self.releases, self.breaks = [], breaks
+                with self.assertRaises(subprocess.CalledProcessError):
+                    self.publish()
+                self.assertTrue(self.releases[0]["draft"])
+                if breaks == "upload" and there:
+                    self.release(("release", "upload", *(str(self.folder / n) for n in self.names[:there])))
+                self.calls = []
+                said = self.publish()
+                self.assertFalse(self.releases[0]["draft"])
+                self.assertEqual(self.releases[0]["body"], "## What's Changed\n* All of it")
+                self.assertEqual(len(self.releases[0]["assets"]), 5)
+                self.assertIn(f"Uploaded {5 - there} files to v1.2.3; {there} were already there.", said)
+                self.assertNotIn("::warning::", said)
+                self.assertEqual(self.did("release", "create"), [])
+
+    def test_what_a_person_does_meanwhile_counts(self):
+        def writes():
+            self.releases[0]["body"] = f"Read this first.\r\n{publish.mark(SHA)}\r\nMore."
+
+        def holds_back():
+            self.releases[0]["body"] = "Not yet."
+
+        def publishes():
+            self.releases[0] |= {"draft": False, "body": "Out."}
+
+        warning = "::warning::v1.2.3 is still a draft"
+        for person, theirs, draft, body in (
+            (writes, False, False, "Read this first.\nMore."),
+            (holds_back, False, True, "Not yet."),
+            (publishes, False, False, "Out."),
+            (publishes, True, False, "Out."),
+        ):
+            with self.subTest(person.__name__, theirs=theirs):
+                self.meanwhile, self.releases = person, []
+                if theirs:
+                    self.releases = [{"tag_name": "v1.2.3", "draft": True, "assets": [], "body": "Notes",
+                                      "author": {"login": "somebody"}}]
+                self.assertEqual(warning in self.publish(), draft)
+                self.assertEqual((self.releases[0]["draft"], self.releases[0]["body"]), (draft, body))
+        self.meanwhile, self.releases = lambda: self.releases.clear(), []
+        with self.assertRaisesRegex(publish.Refused, "deleted while this ran"):
+            self.publish()
+
+    def test_a_release_is_not_published_without_its_tag(self):
+        self.publish()
+        for step in ("create", "edit"):
+            self.assertIn("--verify-tag", self.did("release", step)[0])
+
+    def test_a_draft_that_is_not_the_kit_s_stays_one(self):
+        bot, person = "github-actions[bot]", "somebody"
+        ours = publish.mark(SHA)
+        for why, login, body in (
+            ("a person's", person, "Notes"),
+            ("another workflow's", bot, "Notes"),
+            ("a person's with the line", person, ours),
+            ("of another commit", bot, publish.mark("b" * 40)),
+            ("with the line in a sentence", bot, f"See {ours}"),
+            ("without notes", bot, None),
+        ):
+            with self.subTest(why):
+                self.calls = []
+                self.releases = [{"tag_name": "v1.2.3", "draft": True, "assets": [], "body": body,
+                                  "author": {"login": login}}]
+                self.assertIn("::warning::v1.2.3 is still a draft", self.publish())
+                self.assertEqual([c[1] for c in self.did("release")], ["upload"])
+                self.assertEqual((self.releases[0]["draft"], self.releases[0]["body"]), (True, body))
+                self.assertEqual(len(self.releases[0]["assets"]), 5)
 
     def test_a_published_file_stops_everything(self):
         self.releases = [{"tag_name": "v1.2.3", "draft": False, "assets": [
@@ -431,7 +547,6 @@ class Publish(unittest.TestCase):
         self.publish(sleep=published)
         self.assertEqual([c[1] for c in self.did("release")], ["upload"])
         self.releases, self.calls = [], []
-        (self.folder / "App-v1.2.3-desktop-checksums.txt").unlink()
         self.runs = [{"status": "completed", "conclusion": "failure"}]
         with self.assertRaisesRegex(publish.Refused, "failed"):
             self.publish()

@@ -5,6 +5,10 @@ A file on a published release is never replaced. If one of the names is taken
 by the same file it is skipped, so a failed run can be run again; if it is
 taken by a different one nothing is uploaded at all.
 
+A release that the kit makes is a draft until every file is on it. If the run
+breaks off before that, the next one finds the draft and publishes it. A draft
+that anyone else made gets the files and stays a draft.
+
 Usage: publish.py <folder of installers>, with TAG, SHA, PRODUCT, PREFIX, WAIT,
 RELEASE_WORKFLOW, GITHUB_REPOSITORY and GH_TOKEN set.
 """
@@ -21,8 +25,25 @@ WAIT_MINUTES = 90
 POLL_SECONDS = 30
 
 
+# Who a workflow's token acts as.
+WORKFLOWS = "github-actions[bot]"
+
+
 class Refused(Exception):
     pass
+
+
+def mark(sha):
+    """The line in the notes of a draft that the kit made. It is not drawn, and
+    is gone when the release is published."""
+    return f"<!-- goc-desktop-kit: draft of {sha} -->"
+
+
+def is_ours(release, sha):
+    """Whether the kit made this draft, for this commit. Another workflow of the
+    app has the same author, and anyone may write notes, so it takes both."""
+    author = (release.get("author") or {}).get("login")
+    return author == WORKFLOWS and mark(sha) in (release.get("body") or "").splitlines()
 
 
 def gh(*args):
@@ -126,11 +147,10 @@ def main(folder):
     if json.loads(gh("api", f"repos/{repo}/commits/refs/tags/{tag}"))["sha"] != sha:
         raise Refused(f"the tag {tag} was moved while this ran")
 
-    ours = release is None
-    if ours:
+    if release is None:
         # A draft until every file is there, so nobody sees half a release.
         gh("release", "create", tag, "--repo", repo, "--draft", "--verify-tag",
-           "--generate-notes", "--title", f"{env['PRODUCT']} {tag}",
+           "--generate-notes", "--notes", mark(sha), "--title", f"{env['PRODUCT']} {tag}",
            *(["--prerelease"] if "-" in tag else []))
         release = find_release(repo, tag)
         if release is None:
@@ -141,8 +161,18 @@ def main(folder):
     if upload:
         # Without --clobber: a name taken since the check above is an error.
         gh("release", "upload", tag, "--repo", repo, *(str(folder / n) for n in upload))
-    if ours:
-        gh("release", "edit", tag, "--repo", repo, "--draft=false")
+    if release["draft"]:
+        # As it is now: somebody may have changed or published it meanwhile.
+        release = find_release(repo, tag)
+        if release is None:
+            raise Refused(f"the release {tag} is gone: it was deleted while this ran")
+    if release["draft"] and is_ours(release, sha):
+        notes = "\n".join(line for line in release["body"].splitlines() if line != mark(sha))
+        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag",
+           "--notes", notes.strip())
+    elif release["draft"]:
+        print(f"::warning::{tag} is still a draft: it was not made by the kit for this commit, or was held back, "
+              "so a person has to publish it. The installers are on it.")
     print(f"Uploaded {len(upload)} files to {tag}; {len(wanted) - len(upload)} were already there.")
 
 
