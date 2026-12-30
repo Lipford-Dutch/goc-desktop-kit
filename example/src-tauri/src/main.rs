@@ -74,6 +74,12 @@ fn menu() -> Vec<MenuItem> {
         close: "Done",
         on_submit: Box::new(|desktop, answers| {
             let (name, secret) = (answers.get("name"), answers.get("secret"));
+            // For the smoke test: work until it says to go on, and go wrong.
+            let go_on = desktop.data_dir().join("go-on");
+            while name == "slow" && !go_on.exists() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert_ne!(name, "panic", "on purpose");
             if secret.is_empty() {
                 return Err("Enter a secret.".into());
             }

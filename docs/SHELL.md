@@ -60,13 +60,21 @@ not write either down for the server.
 ### Items of the app's own in the menu
 
 `Shell::menu` is a list of them. They are one group in the Workspace menu, below
-Reload, in the app's order. The app gives every word; the shell adds none.
+Reload, in the app's order. The words are the app's, but for the shell's own
+sentences below.
 
 - `Action::Run` runs the app's own code on a thread of its own, once at a time.
 - `Action::Form` asks for something first. The app gives the words, the fields
   and what to do with the answers, and the launcher draws it. Closing it goes
   back to the page it was opened from. A server that is still starting goes on
-  behind it.
+  behind it. One left with the browser's Back is over, as if it was closed.
+- **An item's action runs whichever server is shown**, also a remote one, and
+  while the bundled server is not running. An app whose action is about the
+  local workspace checks that itself: `Desktop::local_port` is the bundled
+  server's port while it is ready.
+- **Opening a form leaves the server's page, and closing it loads that page
+  again.** The address is kept. How far the page was scrolled and anything typed
+  on it and not saved are lost, as with "Switch server…".
 - `Desktop::show_item` and `hide_item` add, change and take away an item while
   the app runs, always at the same place. `MenuItem::hidden` leaves it out until
   then, and `at_top` is for news about the app, such as an update: below About on
@@ -75,12 +83,31 @@ Reload, in the app's order. The app gives every word; the shell adds none.
 
 What a person types in a form goes to the app's own code and nowhere else:
 
-- The launcher's page sends the answers and not which form they are for. The
-  shell knows which one the person opened.
+- The launcher's page says which opening of a form the answers are for, by a
+  number, and the shell refuses any but the one that is open.
 - Answers that are not for exactly the fields of that form are refused before
-  the app sees them.
+  the app sees them. So is one over 10,000 bytes, or all of them over 40,000.
+- A password field is emptied as the form is sent, whatever comes of it, and
+  every field when the page is left.
 - A server's page is refused the command, as it is all of them.
 - The page gets back only the text the app returns, and shows it as text.
+
+These are the shell's own sentences, the same in every app. All are shown in the
+form's error line:
+
+| Sentence | When |
+|---|---|
+| The last one is still being worked on. Wait a moment and try again. | A form was closed while the app worked on it, opened again and sent |
+| What you entered is too long. Shorten it and try again. | An answer, or all of them, is over the limit |
+| Something went wrong, and this may not have been done. Check before you try again. | The app's code panicked, or the command failed in a way nobody meant |
+| No form is open. | No normal way to it is known |
+| This form is no longer the open one. Close it and open it again. | No normal way to it is known |
+| These are not the fields of this form. | No normal way to it is known |
+| This item has no form. | No normal way to it is known |
+| The app is still starting. | No normal way to it is known |
+
+The third is not shown if an app is built with `panic = "abort"`: a panic ends
+that app at once.
 
 ### What a server must not do
 

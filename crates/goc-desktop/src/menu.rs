@@ -4,6 +4,7 @@ use crate::app::{main_window, AppState};
 use crate::resources::Resources;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -18,6 +19,22 @@ pub(crate) const MENU_RELOAD: &str = "goc_reload";
 pub(crate) const MENU_QUIT: &str = "goc_quit";
 /// Before the id an app gives its item, so it cannot be one of the above.
 const ITEM_PREFIX: &str = "goc_item:";
+
+/// The most one answer may be, and all of them together, in bytes.
+const ANSWER_LIMIT: usize = 10_000;
+const ANSWERS_LIMIT: usize = 40_000;
+
+// What the shell itself can say in the error line of any app's form. The page
+// has one more, for when the command fails in a way nobody meant. `SHELL.md`
+// lists them all.
+pub(crate) const NO_FORM: &str = "No form is open.";
+pub(crate) const OTHER_FORM: &str =
+    "This form is no longer the open one. Close it and open it again.";
+pub(crate) const STARTING: &str = "The app is still starting.";
+const NOT_A_FORM: &str = "This item has no form.";
+const WRONG_FIELDS: &str = "These are not the fields of this form.";
+const TOO_LONG: &str = "What you entered is too long. Shorten it and try again.";
+const STILL_BUSY: &str = "The last one is still being worked on. Wait a moment and try again.";
 
 /// An item of the app's own in the menu.
 pub struct MenuItem {
@@ -46,7 +63,8 @@ pub enum Action {
 
 pub type OnSubmit = Box<dyn Fn(&Desktop, &Answers) -> Result<String, String> + Send + Sync>;
 
-/// A form the launcher draws. The shell adds no words to it.
+/// A form the launcher draws. These are its words, but for a few sentences of
+/// the shell's own about a form that cannot be sent, the same in every app.
 pub struct Form {
     pub title: &'static str,
     /// Below the title; may be empty.
@@ -76,23 +94,26 @@ pub struct Field {
 pub enum FieldKind {
     Text,
     Email,
-    /// Not shown as it is typed, and emptied once it is sent.
+    /// Not shown as it is typed, and emptied as it is sent, whatever comes of it.
     Password,
 }
 
-/// What a person typed: one text for every field of the form, not trimmed or
-/// checked, and nothing else. Not `Debug`, so it does not end up in a log.
+/// What a person typed: one text for every field of the form, none very long,
+/// not trimmed or otherwise checked, and nothing else. Not `Debug`, so it does not end up in a log.
 pub struct Answers(BTreeMap<String, String>);
 
 impl Answers {
-    /// Only if they are for exactly the fields of the form.
+    /// Only if they are for exactly the fields of the form, and not too long.
     fn new(fields: &[Field], given: BTreeMap<String, String>) -> Result<Self, String> {
         let all = fields.iter().all(|field| given.contains_key(field.id));
-        if all && given.len() == fields.len() {
-            Ok(Self(given))
-        } else {
-            Err("These are not the fields of this form.".into())
+        if !all || given.len() != fields.len() {
+            return Err(WRONG_FIELDS.into());
         }
+        let sizes = || given.values().map(String::len);
+        if sizes().any(|size| size > ANSWER_LIMIT) || sizes().sum::<usize>() > ANSWERS_LIMIT {
+            return Err(TOO_LONG.into());
+        }
+        Ok(Self(given))
     }
 
     /// Empty for a field the form does not have.
@@ -211,21 +232,32 @@ impl Desktop {
         }
     }
 
-    /// Hands what was typed in the form of item `index` to the app.
+    /// Hands what was typed in the form of item `index` to the app. `None` if
+    /// the app's code panicked, so nobody knows what it did.
     pub(crate) fn submit(
         &self,
         index: usize,
         given: BTreeMap<String, String>,
-    ) -> Result<String, String> {
+    ) -> Option<Result<String, String>> {
         let entry = &self.state.items().entries[index];
         let Action::Form(form) = &entry.item.action else {
-            return Err("This item has no form.".into());
+            return Some(Err(NOT_A_FORM.into()));
         };
-        let answers = Answers::new(&form.fields, given)?;
-        let _busy = entry
-            .begin()
-            .ok_or("The last one is still being worked on. Wait a moment and try again.")?;
-        (form.on_submit)(self, &answers)
+        let answers = match Answers::new(&form.fields, given) {
+            Ok(answers) => answers,
+            Err(why) => return Some(Err(why)),
+        };
+        let Some(_busy) = entry.begin() else {
+            return Some(Err(STILL_BUSY.into()));
+        };
+        // Not what it says of it: that could have an answer in it.
+        catch_unwind(AssertUnwindSafe(|| (form.on_submit)(self, &answers)))
+            .map_err(|_| {
+                let id = entry.item.id;
+                self.state
+                    .log(&format!("the app's code for the form {id} panicked"));
+            })
+            .ok()
     }
 }
 
@@ -535,6 +567,25 @@ mod tests {
             assert!(Answers::new(&fields, given(wrong)).is_err(), "{wrong:?}");
         }
         assert!(Answers::new(&[], given(&[])).is_ok());
+    }
+
+    #[test]
+    fn an_answer_has_a_size_and_so_have_all_of_them() {
+        let fields = ["a", "b", "c", "d", "e"].map(field);
+        let sent = |size: usize, other: usize| {
+            let (long, others) = ("x".repeat(size), "x".repeat(other));
+            let texts = [&long, &others, &others, &others, &others];
+            let pairs: Vec<_> = fields
+                .iter()
+                .map(|f| f.id)
+                .zip(texts.map(|t| &**t))
+                .collect();
+            Answers::new(&fields, given(&pairs)).err()
+        };
+        assert_eq!(sent(ANSWER_LIMIT, 0), None);
+        assert_eq!(sent(ANSWER_LIMIT + 1, 0).as_deref(), Some(TOO_LONG));
+        assert_eq!(sent(8_000, 8_000), None);
+        assert_eq!(sent(8_001, 8_000).as_deref(), Some(TOO_LONG));
     }
 
     #[test]

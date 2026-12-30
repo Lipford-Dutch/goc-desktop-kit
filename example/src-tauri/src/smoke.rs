@@ -152,7 +152,7 @@ fn run(d: &Driver) -> Result<&'static str, String> {
     send(
         d,
         "answers with no form open are refused",
-        "{ name: 'a', secret: 'b' }",
+        "1, answers: { name: 'a', secret: 'b' }",
         "No form is open.",
     )?;
     d.holds(
@@ -209,9 +209,18 @@ fn run(d: &Driver) -> Result<&'static str, String> {
         "done",
     )?;
 
-    // A crash.
+    // A crash, on a page that a form was left for with Back.
+    d.js("location.href = '/four'; 0");
+    d.holds("a fourth page is shown", "location.pathname === '/four'")?;
+    open_form(d)?;
+    d.js("history.back(); 0");
+    d.holds("Back leaves the form", "location.pathname === '/four'")?;
     d.js("fetch('/crash').catch(() => {}); 0");
-    d.until("a crash is reported", VIEW, &"view-error".into())?;
+    d.until(
+        "a crash is reported, not the form",
+        VIEW,
+        &"view-error".into(),
+    )?;
     d.js("document.getElementById('btn-retry').click(); 0");
     d.holds("retry starts it again", ON_SERVER)?;
     d.until("at the same address", "location.origin", &home)?;
@@ -308,8 +317,8 @@ fn run_menu(d: &Driver) -> Result<(), String> {
     // The form, opened from a page other than the first.
     d.js("location.href = '/second?x=1'; 0");
     d.holds("a second page is shown", "location.pathname === '/second'")?;
-    desktop.choose_item("name")?;
-    d.until("the form opens", VIEW, &"view-form".into())?;
+    open_form(d)?;
+    screenshot();
     d.until(
         "in the app's words",
         "['app-form-title', 'app-form-text', 'btn-app-form-submit', 'btn-app-form-close', 'app-form-fields'].map(id => document.getElementById(id).textContent).join('|')",
@@ -320,29 +329,64 @@ fn run_menu(d: &Driver) -> Result<(), String> {
     for (what, answers) in [
         (
             "a field the form does not have is refused",
-            "{ name: 'a', secret: 'b', path: 'c' }",
+            "1, answers: { name: 'a', secret: 'b', path: 'c' }",
         ),
-        ("a form with a field missing is refused", "{ name: 'a' }"),
+        (
+            "a form with a field missing is refused",
+            "1, answers: { name: 'a' }",
+        ),
     ] {
         send(d, what, answers, "These are not the fields of this form.")?;
+    }
+    for (what, answers, why) in [
+        (
+            "answers for another form are refused",
+            "7, answers: { name: 'a', secret: 'b' }",
+            "This form is no longer the open one.",
+        ),
+        (
+            "an answer that is far too long is refused",
+            "1, answers: { name: 'a'.repeat(20e6), secret: 'b' }",
+            "What you entered is too long.",
+        ),
+    ] {
+        send(d, what, answers, why)?;
     }
     if data.join("named").exists() {
         return Err("the app was given an answer that was refused".into());
     }
 
     d.js(
-        "document.getElementById('app-form-field-0').value = 'Ann <i>';
-          document.getElementById('btn-app-form-submit').click(); 0",
+        "for (const how of [{ isComposing: true }, { keyCode: 229 }]) {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...how }));
+          } 0",
     );
+    thread::sleep(Duration::from_secs(1));
+    d.until(
+        "Escape while text is composed leaves the form open",
+        VIEW,
+        &"view-form".into(),
+    )?;
+
+    fill_and_send(d, "Ann <i>", "");
     d.until(
         "what the app refuses is said",
-        "document.getElementById('app-form-error').textContent",
+        ERROR,
         &"Enter a secret.".into(),
     )?;
-    d.js(
-        "document.getElementById('app-form-field-1').value = 'hunter2';
-          document.getElementById('btn-app-form-submit').click(); 0",
-    );
+    fill_and_send(d, "panic", "hunter1");
+    d.until(
+        "an app that fails in a way nobody meant is told in the shell's words",
+        ERROR,
+        &"Something went wrong, and this may not have been done. Check before you try again."
+            .into(),
+    )?;
+    d.holds(
+        "the secret is gone from the page after a failure too",
+        "document.getElementById('app-form-field-1').value === ''
+           && document.getElementById('app-form-field-0').value === 'panic'",
+    )?;
+    fill_and_send(d, "Ann <i>", "hunter2");
     d.until(
         "what the app says of it is shown as text",
         "document.getElementById('app-form-done').textContent",
@@ -365,22 +409,121 @@ fn run_menu(d: &Driver) -> Result<(), String> {
     send(
         d,
         "a server's page cannot send a form",
-        "{ name: 'a', secret: 'b' }",
+        "1, answers: { name: 'a', secret: 'b' }",
         "not allowed",
     )?;
+
+    // Left with the browser's Back.
+    open_form(d)?;
+    d.js("document.getElementById('app-form-field-1').value = 'hunter3'; history.back(); 0");
+    d.holds("Back leaves the form", "location.pathname === '/second'")?;
+    d.js("history.forward(); 0");
+    d.until(
+        "Forward does not bring it back",
+        VIEW,
+        &"view-switcher".into(),
+    )?;
+    d.holds(
+        "nor what was typed in it",
+        "[...document.querySelectorAll('#app-form input')].every(i => i.value === '')",
+    )?;
+    d.js("history.back(); 0");
+    d.holds("Back again", "location.pathname === '/second'")?;
+    d.js("location.href = '/third'; 0");
+    d.holds("a third page is shown", "location.pathname === '/third'")?;
+    open_form(d)?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds(
+        "closing it goes back to the third page, not the second",
+        "location.pathname === '/third'",
+    )?;
+
+    // Closed while the app works on it, and opened and sent again.
+    open_form(d)?;
+    fill_and_send(d, "slow", "hunter4");
+    d.until(
+        "the form says that the app works on it",
+        "document.getElementById('btn-app-form-submit').textContent",
+        &"Saving…".into(),
+    )?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("it can be closed", "location.pathname === '/third'")?;
+    open_form(d)?;
+    fill_and_send(d, "Bob", "hunter5");
+    d.until(
+        "but the next has to wait",
+        ERROR,
+        &"The last one is still being worked on. Wait a moment and try again.".into(),
+    )?;
+    std::fs::write(data.join("go-on"), "").map_err(|e| e.to_string())?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("the third page is back", "location.pathname === '/third'")?;
+
     let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
-    if log.contains("hunter2") {
+    if !log.contains("the app's code for the form name panicked") {
+        return Err("the log does not say that the app's code failed".into());
+    }
+    if log.contains("hunter") {
         return Err("the secret is in the log".into());
     }
     Ok(())
 }
 
-/// Sends `answers` as the page would, and expects an error with `why` in it.
-fn send(d: &Driver, what: &str, answers: &str, why: &str) -> Result<(), String> {
+const ERROR: &str = "document.getElementById('app-form-error').textContent";
+
+fn open_form(d: &Driver) -> Result<(), String> {
+    goc_desktop::Desktop::of(&d.app)
+        .ok_or("no desktop")?
+        .choose_item("name")?;
+    d.until("the form opens", VIEW, &"view-form".into())
+}
+
+fn fill_and_send(d: &Driver, name: &str, secret: &str) {
+    d.js(&format!(
+        "document.getElementById('app-form-field-0').value = '{name}';
+         document.getElementById('app-form-field-1').value = '{secret}';
+         document.getElementById('btn-app-form-submit').click(); 0"
+    ));
+}
+
+/// Without a console window, which would be in front of the app.
+fn powershell() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new("powershell");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
+}
+
+/// A picture of the screen, for a person to look at, if CI names a file for it.
+fn screenshot() {
+    let Some(file) = std::env::var_os("GOC_EXAMPLE_SCREENSHOT") else {
+        return;
+    };
+    thread::sleep(Duration::from_secs(1));
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("screencapture");
+        command.arg("-x").arg(file);
+        command
+    } else if cfg!(windows) {
+        let mut command = powershell();
+        command.args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $s = [System.Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height; [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Location, [System.Drawing.Point]::Empty, $s.Size); $b.Save($env:GOC_EXAMPLE_SCREENSHOT)"]);
+        command
+    } else {
+        let mut command = std::process::Command::new("import");
+        command.args(["-window", "root"]).arg(file);
+        command
+    };
+    println!("smoke: screenshot: {:?}", command.status());
+}
+
+/// Sends `sent`, a serial and the answers, as the page would, and expects to be
+/// told `why` not.
+fn send(d: &Driver, what: &str, sent: &str, why: &str) -> Result<(), String> {
     d.js(&format!(
         "window.__sent = null;
-         window.__TAURI_INTERNALS__.invoke('plugin:goc-desktop|submit_form', {{ answers: {answers} }})
-           .then(() => {{ window.__sent = 'accepted'; }}, e => {{ window.__sent = String(e); }}); 0"
+         window.__TAURI_INTERNALS__.invoke('plugin:goc-desktop|submit_form', {{ serial: {sent} }})
+           .then(r => {{ window.__sent = r.done ? 'accepted' : r.text; }}, e => {{ window.__sent = String(e); }}); 0"
     ));
     d.holds(what, &format!("(window.__sent || '').includes('{why}')"))
 }

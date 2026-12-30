@@ -1,6 +1,6 @@
 [package]
 name = "goc-desktop"
-version = "0.1.0"
+version = "0.2.0"
 description = "The desktop shell shared by the Lipford-Dutch apps"
 authors = ["Lipford-Dutch"]
 license = "MIT"

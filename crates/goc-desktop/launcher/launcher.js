@@ -16,6 +16,9 @@
   var drawnForm = null;
   var answers = [];
   var sending = false;
+  // Of the shell's own, for when a command fails in a way nobody meant. What
+  // Tauri says of that is not for the person.
+  var UNEXPECTED = "Something went wrong, and this may not have been done. Check before you try again.";
 
   function $(id) { return document.getElementById(id); }
   var form = $("remote-form");
@@ -103,18 +106,20 @@
     sending = true;
     var form = state.form;
     var given = {};
-    answers.forEach(function (a) { given[a.id] = a.input.value; });
+    answers.forEach(function (a) {
+      given[a.id] = a.input.value;
+      if (a.secret) a.input.value = "";
+    });
     var submit = $("btn-app-form-submit");
     submit.disabled = true;
     submit.textContent = form.busy;
     message($("app-form-error"), "");
     message($("app-form-done"), "");
-    call("submit_form", { answers: given }).then(function (text) {
-      answers.forEach(function (a) { if (a.secret) a.input.value = ""; });
-      message($("app-form-done"), text);
-      $("btn-app-form-close").textContent = form.close;
-    }, function (err) {
-      message($("app-form-error"), err);
+    call("submit_form", { serial: form.serial, answers: given }).then(function (reply) {
+      message($(reply.done ? "app-form-done" : "app-form-error"), reply.text);
+      if (reply.done) $("btn-app-form-close").textContent = form.close;
+    }, function () {
+      message($("app-form-error"), UNEXPECTED);
     }).then(function () {
       sending = false;
       submit.disabled = false;
@@ -122,9 +127,13 @@
     });
   }
 
-  function closeAppForm() {
+  function emptyAppForm() {
     answers.forEach(function (a) { a.input.value = ""; });
-    return run("close_form", {}, function (err) { message($("app-form-error"), err); });
+  }
+
+  function closeAppForm() {
+    emptyAppForm();
+    return run("close_form", {}, function () { message($("app-form-error"), UNEXPECTED); });
   }
 
   function button(label, className, onClick) {
@@ -308,7 +317,9 @@
   });
   $("btn-app-form-close").addEventListener("click", closeAppForm);
   document.addEventListener("keydown", function (e) {
-    if (e.key !== "Escape") return;
+    // While Japanese or Chinese is composed, Escape ends that and nothing else.
+    // Safari's last one of it is known only by its code.
+    if (e.key !== "Escape" || e.isComposing || e.keyCode === 229) return;
     if (state && state.form) {
       closeAppForm();
       return;
@@ -317,9 +328,16 @@
     else if (state && state.can_return && !$("view-switcher").classList.contains("hidden")) returnToActive();
   });
 
-  run("get_state", {}, function (err) {
-    $("error").textContent = String(err);
-    show($("view-connecting"), false);
-    show($("view-error"), true);
-  });
+  function load() {
+    run("get_state", {}, function (err) {
+      $("error").textContent = String(err);
+      show($("view-connecting"), false);
+      show($("view-error"), true);
+    });
+  }
+  // Back and Forward can bring this page back as it was left, with a form that
+  // is over since.
+  window.addEventListener("pagehide", emptyAppForm);
+  window.addEventListener("pageshow", function (e) { if (e.persisted) load(); });
+  load();
 })();

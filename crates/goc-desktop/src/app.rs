@@ -3,7 +3,7 @@
 use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::lock::Lock;
-use crate::menu::{on_menu, Desktop, FormView, Items};
+use crate::menu::{on_menu, Desktop, FormView, Items, NO_FORM, OTHER_FORM, STARTING};
 use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
@@ -677,7 +677,7 @@ fn probe_remote(origin: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> Snapshot {
-    state.runtime().showing_server = false;
+    state.runtime().launcher_asks();
     state.snapshot()
 }
 
@@ -796,6 +796,15 @@ struct OpenForm {
     serial: u64,
     /// The page to go back to.
     behind: Option<Url>,
+    /// The launcher has loaded since it was opened.
+    drawn: bool,
+}
+
+/// What came of sending a form, and what to tell the person.
+#[derive(Serialize)]
+struct Reply {
+    done: bool,
+    text: String,
 }
 
 impl AppState {
@@ -852,19 +861,46 @@ impl AppState {
 
 impl Runtime {
     fn begin_form(&mut self, item: usize, page: Option<Url>) {
-        let behind = match self.form.take() {
-            Some(form) => form.behind,
-            // The page itself, not `showing_server`: the launcher can still ask
-            // how things are after the window was sent to the server.
-            None => page.filter(|url| !is_bundled_ui_url(url)),
-        };
+        // The page itself, not `showing_server`: the launcher can still ask how
+        // things are after the window was sent to the server. On the launcher,
+        // it is the page behind the form this one takes the place of.
+        let behind = page
+            .filter(|url| !is_bundled_ui_url(url))
+            .or_else(|| self.form.take()?.behind);
         self.forms += 1;
         self.form = Some(OpenForm {
             item,
             serial: self.forms,
             behind,
+            drawn: false,
         });
         self.showing_server = false;
+    }
+
+    /// The launcher has loaded, and draws what is open.
+    fn launcher_asks(&mut self) {
+        self.showing_server = false;
+        if let Some(form) = &mut self.form {
+            form.drawn = true;
+        }
+    }
+
+    /// The window has gone to another page. If that is a server's, a form that
+    /// was on it was left without being closed, as Back does, and is over. One
+    /// not drawn yet is still to come: this page was on its way before it.
+    fn page_changed(&mut self, url: &Url) {
+        if !is_bundled_ui_url(url) && self.form.as_ref().is_some_and(|form| form.drawn) {
+            self.form = None;
+        }
+    }
+
+    /// The item whose form `serial` is, if that one is open.
+    fn form_item(&self, serial: u64) -> Result<usize, &'static str> {
+        match &self.form {
+            None => Err(NO_FORM),
+            Some(form) if form.serial != serial => Err(OTHER_FORM),
+            Some(form) => Ok(form.item),
+        }
     }
 
     /// Returns the page behind the form, if its server is still the one in use.
@@ -876,20 +912,26 @@ impl Runtime {
     }
 }
 
-/// Hands what was typed to the app, for the form a person opened and no other.
-/// The page says what was typed, never which form it is for. Not on the main
-/// thread, since the app may take its time.
+/// Hands what was typed to the app, for the form a person opened and no other:
+/// the page says which one it drew, and any but the open one is refused. It
+/// fails only in ways nobody meant, for which the page has a sentence. Not on
+/// the main thread, since the app may take its time.
 #[tauri::command(async)]
 fn submit_form(
     handle: AppHandle,
     state: State<'_, AppState>,
+    serial: u64,
     answers: BTreeMap<String, String>,
-) -> Result<String, String> {
-    let item = state.runtime().form.as_ref().map(|form| form.item);
-    let item = item.ok_or("No form is open.")?;
-    Desktop::of(&handle)
-        .ok_or("The app is still starting.")?
-        .submit(item, answers)
+) -> Result<Reply, ()> {
+    let item = state.runtime().form_item(serial);
+    let desktop = Desktop::of(&handle).ok_or(STARTING);
+    let result = match item.and_then(|item| Ok((item, desktop?))) {
+        Ok((item, desktop)) => desktop.submit(item, answers).ok_or(())?,
+        Err(why) => Err(why.to_string()),
+    };
+    let done = result.is_ok();
+    let text = result.unwrap_or_else(|why| why);
+    Ok(Reply { done, text })
 }
 
 /// Goes back to the page the form was opened from. `None` if the window is on
@@ -994,6 +1036,7 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
         .ok_or("tauri.conf.json needs a window labelled main with \"create\": false")?;
 
     let (for_nav, for_new, for_download) = (state.clone(), state.clone(), state.clone());
+    let for_page = state.clone();
     let handle = app.handle().clone();
     let downloads = app.path().download_dir().ok();
     let window = WebviewWindowBuilder::from_config(app.handle(), config)?
@@ -1004,6 +1047,7 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
             }
             goes == Goes::Here
         })
+        .on_page_load(move |_, page| for_page.runtime().page_changed(page.url()))
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
                 Goes::Here => show_server(&handle, &for_new, &url),
@@ -1445,6 +1489,13 @@ mod tests {
         rt.begin_form(0, Some(launcher));
         assert_eq!(rt.end_form(), Some(page.clone()));
 
+        // Left without being closed, which nobody noticed, and opened again
+        // from another page.
+        let third = Url::parse("https://a.example/boards/9").unwrap();
+        open(&mut rt, true, &page);
+        rt.begin_form(0, Some(third.clone()));
+        assert_eq!(rt.end_form(), Some(third));
+
         // The server is no longer the one in use.
         for now in [None, Some("https://b.example".to_string())] {
             open(&mut rt, true, &page);
@@ -1477,6 +1528,41 @@ mod tests {
         assert_ne!(form()["serial"], first["serial"]);
         state.runtime().end_form();
         assert!(form().is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_form_left_for_a_page_of_the_server_is_over() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let page = Url::parse("https://a.example/one").unwrap();
+        let mut rt = state.runtime();
+        rt.begin_form(0, Some(page.clone()));
+        // The page it was opened from was still loading.
+        rt.page_changed(&page);
+        assert!(rt.form.is_some());
+        rt.page_changed(&launcher_url());
+        rt.launcher_asks();
+        rt.page_changed(&launcher_url());
+        assert!(rt.form.is_some());
+        rt.page_changed(&page);
+        assert!(rt.form.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_form_that_is_open_can_be_sent() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let mut rt = state.runtime();
+        assert_eq!(rt.form_item(0), Err(NO_FORM));
+        rt.begin_form(0, None);
+        assert_eq!(rt.form_item(1), Ok(0));
+        rt.begin_form(0, None);
+        assert_eq!(rt.form_item(1), Err(OTHER_FORM));
+        assert_eq!(rt.form_item(2), Ok(0));
+        rt.end_form();
+        assert_eq!(rt.form_item(2), Err(NO_FORM));
     }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
