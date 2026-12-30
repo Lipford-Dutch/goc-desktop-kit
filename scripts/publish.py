@@ -123,7 +123,7 @@ def main(folder):
         release = find_release(repo, tag)
 
     # What was built is still what the tag names.
-    if json.loads(gh("api", f"repos/{repo}/commits/tags/{tag}"))["sha"] != sha:
+    if json.loads(gh("api", f"repos/{repo}/commits/refs/tags/{tag}"))["sha"] != sha:
         raise Refused(f"the tag {tag} was moved while this ran")
 
     ours = release is None
