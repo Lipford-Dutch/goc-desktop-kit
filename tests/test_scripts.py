@@ -430,6 +430,7 @@ case "${FAIL-}" in
   "$1 failed") echo "smoke: FAILED: on purpose" >&2 ;;
   "$1 failed, then passed") echo "smoke: FAILED: on purpose" >&2; echo "smoke: passed" ;;
   "$1 silent") ;;
+  "$1 stays") sleep 600 ;;
   "$1 exit") echo "smoke: passed"; exit 3 ;;
   *) echo "smoke: passed" ;;
 esac
@@ -457,7 +458,7 @@ class Smoke(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
             return subprocess.run(
                 ["bash", str(SCRIPTS.parent / "example/smoke.sh"), str(app)],
-                env={**env, "HOME": tmp, "FAIL": fail, "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
+                env={**env, "HOME": tmp, "FAIL": fail, "GOC_EXAMPLE_LIMIT": "10", "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
 
     def test_an_app_that_passes(self):
         # The one that comes back can be quicker than the script.
@@ -480,6 +481,7 @@ class Smoke(unittest.TestCase):
             ("again passed, then more", "the app that came back failed: it did not say that it passed"),
             ("box unasked", "did not quit with a message box open"),
             ("box slow", "quitting with a message box open took"),
+            ("--smoke-box stays", "it did not end"),
             ("--smoke exit", "exit code 3"),
         ]:
             with self.subTest(fail):

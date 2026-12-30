@@ -33,8 +33,20 @@ fail() {
 # its server runs. So what it says counts too, and `verdict` reads that.
 # Not through a pipe, which would wait for the app it opens again.
 start() {
-  local code=0
-  "$app" "$1" > "$said" 2>&1 || code=$?
+  local code=0 pid half_seconds=0
+  "$app" "$1" > "$said" 2>&1 &
+  pid=$!
+  # One that never ends would keep CI waiting and say nothing.
+  while kill -0 "$pid" 2>/dev/null; do
+    half_seconds=$((half_seconds + 1))
+    if [ "$half_seconds" -gt "${GOC_EXAMPLE_LIMIT:-900}" ]; then
+      kill -9 "$pid" || true
+      cat "$said"
+      fail "$2: it did not end"
+    fi
+    sleep 0.5
+  done
+  wait "$pid" || code=$?
   cat "$said"
   [ "$code" -eq 0 ] || fail "$2: exit code $code"
 }

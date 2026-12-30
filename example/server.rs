@@ -154,7 +154,7 @@ fn main() {
             "/save-slowly?1" | "/save-slowly?2" => {
                 save_as(&mut stream, "goc example at once.csv", 3, false)
             }
-            "/save-broken" => save_as(&mut stream, "goc example contacts &amp; notes.csv", 1, true),
+            "/save-broken" => save_as(&mut stream, "goc example contacts &amp; notes.csv", 4, true),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

@@ -575,11 +575,35 @@ fn download_files(d: &Driver) -> Result<Vec<std::path::PathBuf>, String> {
     Ok(files)
 }
 
-/// Asks for a file as a link in a page does, without leaving the page.
-fn click_download(d: &Driver, path: &str) {
+/// Asks for a file as a person does with a link in the page.
+fn click_download(d: &Driver, path: &str) -> Result<(), String> {
+    d.holds("the page is ready", "document.readyState === 'complete'")?;
     d.js(&format!(
-        "{{ const a = document.createElement('a'); a.href = '{path}'; a.download = ''; document.body.append(a); a.click(); }} 0"
+        "window.__link = document.createElement('a'); __link.href = '{path}'; __link.download = ''; document.body.append(__link); 0"
     ));
+    #[cfg(windows)]
+    press_link(d);
+    #[cfg(not(windows))]
+    d.js("__link.click(); 0");
+    Ok(())
+}
+
+/// WebView2 asks before it saves a second file that no person asked for, so
+/// here the key is really pressed.
+#[cfg(windows)]
+fn press_link(d: &Driver) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYEVENTF_KEYUP, VK_RETURN,
+    };
+    if let Some(win) = d.app.get_webview_window("main") {
+        let _ = win.set_focus();
+        let _ = AsRef::<tauri::Webview>::as_ref(&win).set_focus();
+    }
+    d.js("__link.focus(); 0");
+    thread::sleep(Duration::from_millis(500));
+    for how in [0, KEYEVENTF_KEYUP] {
+        unsafe { keybd_event(VK_RETURN as u8, 0, how, 0) };
+    }
 }
 
 /// Where downloads go, what they are called there, and what is said when one
@@ -598,19 +622,19 @@ fn downloads(d: &Driver) -> Result<(), String> {
             })
     };
     let result = (|| {
-        click_download(d, "/save");
+        click_download(d, "/save")?;
         eventually("a download goes to the Downloads folder", || {
             there(&["goc example v1.2.pdf"])
         })?;
         shown_in_its_folder(&download_files(d)?[0])?;
-        click_download(d, "/save");
+        click_download(d, "/save")?;
         let both = ["goc example v1.2 (1).pdf", "goc example v1.2.pdf"];
         eventually("the second of a name is numbered before its ending", || {
             there(&both)
         })?;
-        click_download(d, "/save-slowly?1");
+        click_download(d, "/save-slowly?1")?;
         thread::sleep(Duration::from_millis(500));
-        click_download(d, "/save-slowly?2");
+        click_download(d, "/save-slowly?2")?;
         eventually("two of a name at the same time are both kept", || {
             there(&[
                 "goc example at once (1).csv",
@@ -621,10 +645,11 @@ fn downloads(d: &Driver) -> Result<(), String> {
         })?;
         failed_downloads(d)
     })();
-    for file in download_files(d)? {
+    let files = download_files(d)?;
+    for file in &files {
         std::fs::remove_file(file).map_err(|e| e.to_string())?;
     }
-    result
+    result.map_err(|why| format!("{why}; there are {files:?}"))
 }
 
 fn failed_downloads(d: &Driver) -> Result<(), String> {
@@ -634,7 +659,7 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
     )?;
     let kept = download_files(d)?;
     for _ in 0..2 {
-        click_download(d, "/save-broken");
+        click_download(d, "/save-broken")?;
         thread::sleep(Duration::from_millis(500));
     }
     eventually("a download that fails is reported in a message box", || {
@@ -695,7 +720,7 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
 fn run_box(d: &Driver) -> Result<&'static str, String> {
     d.holds("the bundled server is shown", ON_SERVER)?;
     for _ in 0..2 {
-        click_download(d, "/save-broken");
+        click_download(d, "/save-broken")?;
         thread::sleep(Duration::from_millis(500));
     }
     eventually("a message box is open, and one more waits", || {
