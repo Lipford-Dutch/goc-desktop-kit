@@ -90,12 +90,16 @@ workflows. Without it the kit makes the release itself.
 | Build (macOS, Windows, Linux) | The app's code and its dependencies | Nothing |
 | Sign (macOS, Windows) | Kit scripts at the pinned commit | The signing secrets |
 | Check (macOS, Windows, Linux) | Kit scripts, the installers, and the app's boot check | Nothing |
+| Rehearse publishing (dry run only) | Kit scripts at the pinned commit | Read access to the app's releases and runs |
 | Publish | Kit scripts at the pinned commit | Write access to the app's releases |
 
 - **A tag is what gets built**, whether it was pushed or named by hand. A run
   by hand that publishes must be started from the default branch.
 - **No tag is a dry run**: the same jobs, with nothing published. It signs if
-  the caller passed the secrets, and otherwise puts "unsigned" in the names.
+  the caller passed the secrets, and otherwise puts "unsigned" in the names. It
+  also rehearses publishing with the app's newest release: it resolves that tag
+  and runs the publish script against it, but notes the upload and does not do
+  it. An app without a release is told that this was skipped.
 - **The version** in `tauri.conf.json`, `Cargo.toml` and `Cargo.lock` must be
   the same, and must be the tag's.
 - **A release is all four files and their checksums, or none.** A file on a
