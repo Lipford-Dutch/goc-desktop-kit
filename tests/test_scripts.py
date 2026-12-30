@@ -199,7 +199,7 @@ class ResolveRelease(unittest.TestCase):
             tmp = Path(tmp)
             # A stand-in for gh: it knows one tag.
             (tmp / "gh").write_text(
-                "#!/bin/sh\ncase \"$2\" in */commits/tags/v1.2.3) echo " + SHA + ";; *) exit 1;; esac\n"
+                "#!/bin/sh\ncase \"$2\" in */commits/refs/tags/v1.2.3) echo " + SHA + ";; *) exit 1;; esac\n"
             )
             (tmp / "gh").chmod(0o755)
             base = {
@@ -331,7 +331,7 @@ class Publish(unittest.TestCase):
     def gh(self, *args):
         self.calls.append(args)
         line = " ".join(args)
-        if "/commits/tags/" in line:
+        if "/commits/refs/tags/" in line:
             return json.dumps({"sha": self.tag_sha})
         if "/actions/workflows/" in line:
             return json.dumps({"workflow_runs": self.runs})
