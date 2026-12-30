@@ -3,6 +3,22 @@
 `.github/workflows/release-desktop.yml` turns one commit of an app into four
 installers and, for a tag, attaches them to its GitHub release.
 
+## Choose the workflow commit
+
+You can use this workflow while keeping your existing shell. Choose the
+latest stable tag from the [kit tags](https://github.com/Lipford-Dutch/goc-desktop-kit/tags).
+Read this guide at that tag. In a clone of the kit, fetch the tags and
+replace `<tag>` with the one you chose, including the leading `v`.
+
+```bash
+git fetch --tags
+git rev-parse 'refs/tags/<tag>^{commit}'
+```
+
+Use the full 40-character result for `<commit>` in the app's caller below.
+The command follows an annotated tag to its commit. If you also use the
+[shell crate](SHELL.md), its Cargo dependency takes the tag itself.
+
 ## What an app has
 
 A caller, `.github/workflows/release-desktop.yml`:
@@ -40,7 +56,7 @@ jobs:
     permissions: # For the publish job only. The others can read and no more.
       contents: write
       actions: read
-    uses: Lipford-Dutch/goc-desktop-kit/.github/workflows/release-desktop.yml@<commit> # v0.1.0
+    uses: Lipford-Dutch/goc-desktop-kit/.github/workflows/release-desktop.yml@<commit>
     with:
       product: Penciled
       artifact_prefix: Penciled
@@ -110,7 +126,10 @@ workflows. Without it the kit makes the release itself.
 
 ## Proving a change
 
-Start a dry run with `compare_with` set to the last release. Each check job's
+In the app's Actions tab, choose **Release Desktop**, then **Run workflow**.
+Select the branch to test. Leave `release_tag` empty and set `compare_with`
+to the app's last published tag. Run the workflow and review the Mac,
+Windows and both Linux installers before publishing. Each check job's
 summary shows every file, name, signature, entitlement and setting that differs
 from that release. The older release is only described: it may be from before a
 rule the new one must meet. Signed files and compiled programs always differ in their hashes;

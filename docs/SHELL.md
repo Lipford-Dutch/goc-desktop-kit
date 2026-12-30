@@ -3,10 +3,17 @@
 `crates/goc-desktop` is everything about a desktop app that is not about one
 app. `example/` is the smallest app that uses it.
 
+## Choose the crate version
+
+Pick the latest stable tag on the [tags page](https://github.com/Lipford-Dutch/goc-desktop-kit/tags)
+and open this guide and [the example](../example/src-tauri/src/main.rs) at
+that tag. Replace `<tag>` below with the tag including its leading `v`.
+The release workflow has [its own pin](RELEASE.md#choose-the-workflow-commit).
+
 ## What an app has
 
-- `Cargo.toml`: `goc-desktop = { git = "https://github.com/Lipford-Dutch/goc-desktop-kit", tag = "v0.1.0" }`.
-  `Cargo.lock` holds the commit, and builds use `--locked`.
+- `Cargo.toml`: `goc-desktop = { git = "https://github.com/Lipford-Dutch/goc-desktop-kit", tag = "<tag>" }`.
+  Commit the resulting `Cargo.lock` with the manifest. Build with `--locked`.
 - `rust-toolchain.toml`: Rust 1.100 or later. The crate does not build for
   Windows with an older one.
 - `src/main.rs`: a `Shell` (name, logo, colours, wording, http policy, which
@@ -197,3 +204,23 @@ what it leaves behind through its process group.
   does not know. It is saved in one step before a change takes effect. A
   damaged file is copied to `server-profiles.json.bad`; one that cannot be read
   is never written over.
+
+## Check an upgrade
+
+Use a test account on each platform. Install the previous app release,
+create a local workspace with a record you can recognise and save a remote
+profile. Quit the app. Keep a backup and note the locations of the data
+and config folders, the port file and `server-profiles.json`.
+
+1. Install the candidate over the previous release. Check the app name,
+   binary name, bundle identifier and signing identity against that release.
+2. Start locally. The record should still be there. Check the same data
+   folder and port file are in use. With the old port free, check that the
+   server uses it again.
+3. Switch to the saved remote profile, then back to local. Check that the
+   local record is still there and the remote profile remains in the list.
+4. Quit. Check that the local server exits cleanly and that reopening the
+   app starts just one server.
+
+Keep the previous implementation until these checks pass. Finish with
+[an installer comparison](RELEASE.md#proving-a-change).
