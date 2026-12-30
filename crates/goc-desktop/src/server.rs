@@ -342,6 +342,29 @@ impl Log {
     }
 }
 
+/// What to write in the log of a Rails app that always loads Puma's
+/// `tmp_restart`: a restart closes the file that shows its server is alive.
+/// It reads one line of `config/puma.rb`, so it only knows the plain way to
+/// load it, at the start of a line and with no condition after it.
+pub(crate) fn restart_warning(command: &Command) -> Option<&'static str> {
+    let raw = fs::read_to_string(command.get_current_dir()?.join("config/puma.rb")).ok()?;
+    let always = raw.lines().any(|line| {
+        let mut words = line
+            .split('#')
+            .next()
+            .unwrap_or_default()
+            .split([' ', '(', ')', ':', '"', '\''])
+            .filter(|word| !word.is_empty());
+        line.starts_with("plugin")
+            && words.next() == Some("plugin")
+            && words.next() == Some("tmp_restart")
+            && words.next().is_none()
+    });
+    always.then_some(
+        "warning for the app's developer: config/puma.rb always loads the plugin tmp_restart. A server that restarts itself is lost to the desktop app; load it only outside the desktop app",
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The process
 // ---------------------------------------------------------------------------
@@ -1086,6 +1109,30 @@ mod tests {
             });
             assert_eq!(http_status(port, "/"), status, "{parts:?}");
             server.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_rails_app_that_may_restart_itself_is_told_of() {
+        let dir = TempDir::new();
+        let mut command = Command::new("ruby");
+        assert!(restart_warning(&command).is_none());
+        command.current_dir(&dir.0);
+        assert!(restart_warning(&command).is_none(), "no config/puma.rb");
+        fs::create_dir(dir.0.join("config")).unwrap();
+        for (line, warns) in [
+            ("plugin :tmp_restart", true),
+            ("plugin :tmp_restart # for bin/rails restart", true),
+            ("plugin \"tmp_restart\"", true),
+            ("plugin(:tmp_restart)\r", true),
+            ("# plugin :tmp_restart", false),
+            ("plugin :tmp_restart unless ENV[\"DESKTOP\"]", false),
+            ("unless ENV[\"DESKTOP\"]\n  plugin :tmp_restart\nend", false),
+            ("plugin :solid_queue", false),
+        ] {
+            let puma = format!("port 3000\n{line}\npidfile \"a\"\n");
+            fs::write(dir.0.join("config/puma.rb"), puma).unwrap();
+            assert_eq!(restart_warning(&command).is_some(), warns, "{line}");
         }
     }
 

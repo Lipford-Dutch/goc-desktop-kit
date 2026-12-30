@@ -7,8 +7,8 @@ use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
 use crate::server::{
-    http_status, local_origin, Control, Lifecycle, LocalServer, PortFile, Preparation,
-    ServerProcess, StartContext,
+    http_status, local_origin, restart_warning, Control, Lifecycle, LocalServer, PortFile,
+    Preparation, ServerProcess, StartContext,
 };
 use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store, FILE_NAME};
 use crate::Shell;
@@ -537,6 +537,9 @@ fn start_local(
         .server
         .launch(&state.start_context(port, &control)?)?;
 
+    if let Some(warning) = restart_warning(&launch.command) {
+        state.life.log.line(warning);
+    }
     let open_path = launch.open_path.clone();
 
     let server = {
