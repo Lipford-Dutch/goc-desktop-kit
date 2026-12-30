@@ -65,6 +65,15 @@ jobs:
       - name: Build the example
         working-directory: example/src-tauri
         run: cargo build --release --locked --features tauri/custom-protocol
+      - name: Nothing in front of the example in its pictures
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-Type -Name User32 -Namespace Native -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);'
+          $minimize = 6
+          Get-Process | Where-Object MainWindowHandle -ne 0 | ForEach-Object {
+            "$($_.ProcessName): $([Native.User32]::ShowWindow($_.MainWindowHandle, $minimize))"
+          }
       - name: Run the example
         env:
           GOC_EXAMPLE_SCREENSHOT: ${{ runner.temp }}/pictures/form.png
