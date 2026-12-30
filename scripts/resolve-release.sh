@@ -30,7 +30,7 @@ if [ -n "$tag" ]; then
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] ||
     fail "A release tag looks like v1.2.3."
   [ "$signed" = true ] || fail "The signing secrets are missing: a release is never unsigned."
-  sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$tag" --jq .sha)" ||
+  sha="$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$tag" --jq .sha)" ||
     fail "There is no tag $tag."
   label="$tag"
 else

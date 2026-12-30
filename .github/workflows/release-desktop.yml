@@ -137,6 +137,31 @@ jobs:
             exit 1
           }
 
+  # What a dry run would otherwise not get to: the questions that resolving a tag
+  # and publishing ask GitHub, about the app's newest release. It may only read.
+  rehearse:
+    name: Rehearse publishing
+    needs: meta
+    if: needs.meta.outputs.tag == ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Check out the kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          persist-credentials: false
+      - name: Ask what publishing asks, and change nothing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WAIT: ${{ inputs.wait_for_release }}
+          RELEASE_WORKFLOW: ${{ inputs.release_workflow }}
+        run: python3 scripts/rehearse.py
+
   # ---------------------------------------------------------------------------
   # Building: the app's code, no secrets
   # ---------------------------------------------------------------------------

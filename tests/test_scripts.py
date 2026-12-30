@@ -1,6 +1,8 @@
 """Tests for scripts/: python3 -m unittest discover tests"""
 
 import base64
+import contextlib
+import io
 import json
 import os
 import plistlib
@@ -18,6 +20,7 @@ sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
 import entitlements  # noqa: E402
 import publish  # noqa: E402
+import rehearse  # noqa: E402
 
 SHA = "a" * 40
 
@@ -199,7 +202,7 @@ class ResolveRelease(unittest.TestCase):
             tmp = Path(tmp)
             # A stand-in for gh: it knows one tag.
             (tmp / "gh").write_text(
-                "#!/bin/sh\ncase \"$2\" in */commits/tags/v1.2.3) echo " + SHA + ";; *) exit 1;; esac\n"
+                "#!/bin/sh\ncase \"$2\" in */commits/refs/tags/v1.2.3) echo " + SHA + ";; *) exit 1;; esac\n"
             )
             (tmp / "gh").chmod(0o755)
             base = {
@@ -312,6 +315,39 @@ class Plan(unittest.TestCase):
         self.assertEqual(publish.plan(have, self.wanted, True), (["a.dmg", "b.exe"], [7]))
 
 
+class Rehearse(unittest.TestCase):
+    def main(self, releases, found=SHA):
+        def gh(*args):
+            if "releases?per_page" in args[-1]:
+                return json.dumps([releases] if "--slurp" in args else releases)
+            if "/git/ref/tags/" in args[-1]:
+                return json.dumps({"object": {"type": "tag", "sha": "c" * 40}})
+            if "/git/tags/" in args[-1]:
+                return json.dumps({"object": {"type": "commit", "sha": SHA}})
+            if "/commits/refs/tags/" in args[-1]:
+                return json.dumps({"sha": SHA})
+            raise AssertionError(args)
+
+        env = {"GITHUB_REPOSITORY": "o/r", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml"}
+        said = io.StringIO()
+        with mock.patch.object(publish, "gh", gh), mock.patch.object(rehearse, "resolve", lambda *_: found), \
+                mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said):
+            rehearse.main()
+        return said.getvalue()
+
+    def test_an_app_without_a_release_is_told(self):
+        draft = {"tag_name": "v2.0.0", "draft": True, "assets": []}
+        other = {"tag_name": "nightly", "draft": False, "assets": []}
+        for releases in ([], [draft], [draft, other]):
+            self.assertIn("::notice::Skipped: o/r has no release yet", self.main(releases))
+
+    def test_the_newest_one_is_only_read(self):
+        releases = [{"tag_name": t, "draft": False, "assets": []} for t in ("v1.10.0", "v1.9.0")]
+        self.assertIn(f"Rehearsed with v1.10.0 at {SHA}. Nothing", self.main(releases))
+        with self.assertRaisesRegex(publish.Refused, "resolve-release.sh found bbb"):
+            self.main(releases, "b" * 40)
+
+
 class Publish(unittest.TestCase):
     """main() against a stand-in for GitHub."""
 
@@ -331,7 +367,7 @@ class Publish(unittest.TestCase):
     def gh(self, *args):
         self.calls.append(args)
         line = " ".join(args)
-        if "/commits/tags/" in line:
+        if "/commits/refs/tags/" in line:
             return json.dumps({"sha": self.tag_sha})
         if "/actions/workflows/" in line:
             return json.dumps({"workflow_runs": self.runs})
