@@ -80,6 +80,27 @@ pub struct Launch {
     pub command: Command,
     /// What to open once it answers, such as `/` or a first-run page.
     pub open_path: String,
+    /// The server's name in the system's list of processes, for a person to
+    /// find. Needed if the command is a script that becomes another program;
+    /// otherwise it is the command's own file name.
+    pub program: Option<String>,
+}
+
+impl Launch {
+    pub fn new(command: Command, open_path: impl Into<String>) -> Self {
+        Self {
+            command,
+            open_path: open_path.into(),
+            program: None,
+        }
+    }
+
+    fn program(&self) -> String {
+        let file = || Path::new(self.command.get_program()).file_name();
+        self.program
+            .clone()
+            .unwrap_or_else(|| file().unwrap_or_default().to_string_lossy().into_owned())
+    }
 }
 
 /// How to ask the server to finish, and how long it may take before it is
@@ -704,22 +725,21 @@ impl Lifecycle {
     /// later launch can name it, and [`record`](Self::record) completes that.
     pub fn start(
         &self,
-        command: Command,
+        launch: Launch,
         method: StopMethod,
         control: Control,
         port: u16,
         lock: Lock,
     ) -> Result<Arc<ServerProcess>, String> {
-        let program = Path::new(command.get_program()).file_name();
         self.save_record(&Record {
             pid: 0,
             port,
             data_dir: self.data_dir.clone(),
-            program: program.unwrap_or_default().to_string_lossy().into_owned(),
+            program: launch.program(),
             identity: String::new(),
             control: None,
         });
-        ServerProcess::start(command, method, control, &self.log, lock)
+        ServerProcess::start(launch.command, method, control, &self.log, lock)
             .inspect_err(|_| self.forget())
     }
 
@@ -956,7 +976,9 @@ mod tests {
             life.prepare_folders().unwrap();
             let lock = life.stop_leftover(METHOD).unwrap();
             let control = Control::new(0).unwrap();
-            let server = life.start(command, METHOD, control, 9, lock).unwrap();
+            let server = life
+                .start(Launch::new(command, "/"), METHOD, control, 9, lock)
+                .unwrap();
             server.watch(|_, _| {});
             server
         }
@@ -1043,7 +1065,9 @@ mod tests {
             control: Control,
         ) -> Running {
             let lock = life.stop_leftover(method).unwrap();
-            let server = life.start(command, method, control, 9, lock).unwrap();
+            let server = life
+                .start(Launch::new(command, "/"), method, control, 9, lock)
+                .unwrap();
             server.watch(|_, _| {});
             Running(server)
         }
@@ -1255,7 +1279,13 @@ mod tests {
             let method = StopMethod::Terminate(LONG);
             let lock = life.stop_leftover(method).unwrap();
             let server = life
-                .start(shell("exit 3"), method, control(), 9, lock)
+                .start(
+                    Launch::new(shell("exit 3"), "/"),
+                    method,
+                    control(),
+                    9,
+                    lock,
+                )
                 .unwrap();
             let (tell, told) = std::sync::mpsc::channel();
             server.watch(move |_, how| tell.send(how).unwrap());
@@ -1315,6 +1345,17 @@ mod tests {
             }
             assert!(server.ended().is_none());
 
+            // By the name the app gives it.
+            let other = TempDir::new();
+            let life = lifecycle(&other);
+            let mut launch = Launch::new(sleep(), "/");
+            launch.program = Some("beam.smp".into());
+            let lock = life.stop_leftover(method).unwrap();
+            let named = Running(life.start(launch, method, control(), 9, lock).unwrap());
+            named.watch(|_, _| {});
+            let why = life.stop_leftover(method).err().unwrap();
+            assert!(why.contains("quit beam.smp in"), "{why}");
+
             // Without the note either.
             fs::remove_file(dir.0.join("config").join(RECORD_FILE)).unwrap();
             let why = lifecycle(&dir).stop_leftover(method).err().unwrap();
@@ -1333,7 +1374,9 @@ mod tests {
             let other = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = other.local_addr().unwrap().port();
             let lock = life.stop_leftover(method).unwrap();
-            let server = life.start(sleep(), method, control(), port, lock).unwrap();
+            let server = life
+                .start(Launch::new(sleep(), "/"), method, control(), port, lock)
+                .unwrap();
             server.watch(|_, _| {});
             server.stop();
             assert!(answers(port));
@@ -1347,7 +1390,9 @@ mod tests {
             let method = StopMethod::Terminate(LONG);
             let lock = life.stop_leftover(method).unwrap();
             let command = Command::new(dir.0.join("not there"));
-            assert!(life.start(command, method, control(), 9, lock).is_err());
+            assert!(life
+                .start(Launch::new(command, "/"), method, control(), 9, lock)
+                .is_err());
             assert!(!life.record_path().exists());
             assert!(life.stop_leftover(method).is_ok());
         }

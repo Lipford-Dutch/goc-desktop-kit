@@ -23,10 +23,7 @@ impl LocalServer for ExampleServer {
             let control = format!("{} {}", ctx.control.port, ctx.control.token);
             command.env("GOC_EXAMPLE_CONTROL", control);
         }
-        Ok(Launch {
-            command,
-            open_path: "/?first".into(),
-        })
+        Ok(Launch::new(command, "/?first"))
     }
 
     fn stop_method(&self) -> StopMethod {

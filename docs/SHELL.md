@@ -34,6 +34,20 @@ control server is a `Request` with the path `/stop?token=`.
 
 Plugins and commands only one app has go in through `Shell::extend`.
 
+### What a server must not do
+
+The shell knows that a server is alive by a file the server inherits, and ends
+what it leaves behind through its process group.
+
+- **It must not close files it does not know**, and so must not restart itself:
+  Puma's restart closes them all. A Rails app loads Puma's `tmp_restart` plugin
+  only outside the desktop app.
+- **A program meant to outlive it**, such as a browser, should not get its files,
+  and on macOS and Linux needs a session of its own.
+- **What Erlang or Elixir starts, through a port or `os:cmd`,** gets neither the
+  file nor the group. Most such programs end when their input closes. The app
+  itself must end any that does not, above all one that writes to its data.
+
 ## What the shell does
 
 - **Addresses.** A saved server is an `https://` origin written plainly, or
@@ -59,10 +73,9 @@ Plugins and commands only one app has go in through `Shell::extend`.
   server a crash left is stopped at the next start if it is shown to be the same
   process, by when it started. If the app died in the moment before it could
   note that down, or if only something the server started is left, the window
-  says what still runs and on which port, and nothing is touched. The server
-  must not close files it does not know. A program it starts that is meant to
-  outlive it, such as a browser, should not get them, and on macOS and Linux
-  needs a session of its own.
+  says what still runs and on which port, and nothing is touched. If the command
+  is a script that becomes another program, `Launch::program` says what a person
+  will find in the list of processes.
 - **One copy** runs at a time; a second launch shows the first one's window. If
   the first is quitting, it starts again when it is done. Should two run after
   all, `app.lock` in the data folder lets only one use the local workspace.

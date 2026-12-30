@@ -437,12 +437,12 @@ fn start_local(
         control: &control,
     })?;
 
+    let open_path = launch.open_path.clone();
+
     let server = {
         // Under the lock, so a switch always finds a started server to stop.
         let mut rt = state.current(generation)?;
-        let server = state
-            .life
-            .start(launch.command, method, control, port, lock)?;
+        let server = state.life.start(launch, method, control, port, lock)?;
         rt.local = Some(Arc::clone(&server));
         server
     };
@@ -457,7 +457,7 @@ fn start_local(
         }
         if is_ready(state, port) {
             state.current(generation)?.local_port = Some(port);
-            return Ok((local_origin(port), launch.open_path));
+            return Ok((local_origin(port), open_path));
         }
         thread::sleep(Duration::from_millis(150));
     }
@@ -987,10 +987,7 @@ mod tests {
             });
             let mut command = Command::new("/bin/sh");
             command.args(["-c", self.0]);
-            Ok(crate::Launch {
-                command,
-                open_path: "/".into(),
-            })
+            Ok(crate::Launch::new(command, "/"))
         }
 
         fn stop_method(&self) -> crate::StopMethod {
