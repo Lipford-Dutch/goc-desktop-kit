@@ -28,7 +28,10 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                 let app = app.clone();
                 thread::spawn(move || {
                     let code = match run(&Driver { app: app.clone() }) {
-                        Ok(()) => 0,
+                        Ok(()) => {
+                            println!("smoke: passed");
+                            0
+                        }
                         Err(why) => {
                             eprintln!("smoke: FAILED: {why}");
                             1
@@ -193,7 +196,6 @@ fn run(d: &Driver) -> Result<(), String> {
     d.js("document.getElementById('btn-retry').click(); 0");
     d.holds("retry starts it again", ON_SERVER)?;
     d.until("at the same address", "location.origin", &home)?;
-    println!("smoke: passed");
     Ok(())
 }
 
@@ -211,7 +213,6 @@ fn run_refused(d: &Driver) -> Result<(), String> {
     )?;
     d.js("document.querySelector('.profile button').click(); 0");
     d.holds("choosing the local workspace opens it", ON_SERVER)?;
-    println!("smoke: passed");
     Ok(())
 }
 
@@ -241,7 +242,6 @@ fn run_prepare(d: &Driver) -> Result<(), String> {
         "document.getElementById('status').textContent",
         &"Getting GoC Example ready…".into(),
     )?;
-    println!("smoke: passed");
     Ok(())
 }
 
