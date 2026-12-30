@@ -72,6 +72,10 @@ the server in the middle of one and checks that the next start finishes it.
 And `desktop/server-version.sh`, which gets the same folder and prints the
 version of the server in it: the label that the stage action was given.
 `example/server-version.sh` does.
+**Add it in the same pull request that pins a kit with this rule**
+([#38](https://github.com/Lipford-Dutch/goc-desktop-kit/pull/38) or later), not
+before and not after: with an older kit nothing runs it, and with this one the
+release stops in its first job without it.
 
 **No cache may bring back an output folder:** not `target`, not the bundle folder
 in it, not the app's `resources`. An installer of the last release would be there
