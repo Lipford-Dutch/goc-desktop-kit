@@ -18,7 +18,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -321,6 +321,36 @@ fn open_in_browser(url: &Url) {
     if let Some(mut command) = command {
         spawn_and_forget(command.arg(url.as_str()));
     }
+}
+
+/// The folder for downloads. Linux only knows one if the person's settings name
+/// it, and the web view then uses the folder the app was started from.
+fn downloads_dir(known: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    known.or_else(|| Some(home?.join("Downloads")))
+}
+
+/// Puts a download in `dir`, which is made if it is not there. Like the web
+/// view, it does not write over a file of the same name.
+fn keep_in(dir: &Path, destination: &mut PathBuf) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    if destination.parent() == Some(dir) {
+        return Ok(());
+    }
+    let name = destination.file_name().unwrap_or("download".as_ref());
+    let mut file = dir.join(name);
+    let (stem, end) = {
+        let name = name.to_string_lossy();
+        let (stem, end) = name.split_once('.').unwrap_or((&name, ""));
+        let dot = if end.is_empty() { "" } else { "." };
+        (stem.to_string(), format!("{dot}{end}"))
+    };
+    let mut count = 0;
+    while file.exists() {
+        count += 1;
+        file = dir.join(format!("{stem} ({count}){end}"));
+    }
+    *destination = file;
+    Ok(())
 }
 
 /// Shows a downloaded file in its folder.
@@ -1038,7 +1068,9 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
     let (for_nav, for_new, for_download) = (state.clone(), state.clone(), state.clone());
     let for_page = state.clone();
     let handle = app.handle().clone();
-    let downloads = app.path().download_dir().ok();
+    let known = app.path().download_dir().ok();
+    let downloads = downloads_dir(known, app.path().home_dir().ok());
+    let shown = downloads.clone();
     let window = WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_navigation(move |url| {
             let goes = navigation(url, for_nav.active_origin().as_deref(), for_nav.fixed.links);
@@ -1058,11 +1090,21 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
         })
         // Without a handler, macOS cancels every download.
         .on_download(move |_, event| match event {
-            DownloadEvent::Requested { url, .. } => {
-                may_download(&url, for_download.active_origin().as_deref())
+            DownloadEvent::Requested { url, destination } => {
+                let may = may_download(&url, for_download.active_origin().as_deref());
+                if let (true, true, Some(dir)) = (may, cfg!(target_os = "linux"), &downloads) {
+                    if let Err(e) = keep_in(dir, destination) {
+                        for_download.life.log.line(&format!(
+                            "could not use {} for a download, so it goes to {}: {e}",
+                            dir.display(),
+                            destination.display()
+                        ));
+                    }
+                }
+                may
             }
             DownloadEvent::Finished { path, success, .. } => {
-                if let (true, Some(file), Some(dir)) = (success, path, &downloads) {
+                if let (true, Some(file), Some(dir)) = (success, path, &shown) {
                     if file.starts_with(dir) {
                         reveal(&file);
                     }
@@ -1563,6 +1605,32 @@ mod tests {
         assert_eq!(rt.form_item(2), Ok(0));
         rt.end_form();
         assert_eq!(rt.form_item(2), Err(NO_FORM));
+    }
+
+    #[test]
+    fn a_download_goes_to_the_downloads_folder_also_when_none_is_set() {
+        let home = crate::files::tests::TempDir::new();
+        let home = home.0.as_path();
+        let set = home.join("Loads");
+        let dir = downloads_dir(None, Some(home.into())).unwrap();
+        assert_eq!(dir, home.join("Downloads"));
+        assert_eq!(
+            downloads_dir(Some(set.clone()), Some(home.into())),
+            Some(set)
+        );
+
+        let went = |from: &str| {
+            let mut to = PathBuf::from(from);
+            keep_in(&dir, &mut to).unwrap();
+            std::fs::write(&to, "").unwrap();
+            to.strip_prefix(&dir).unwrap().to_str().unwrap().to_string()
+        };
+        assert_eq!(went("/list.tar.gz"), "list.tar.gz");
+        assert_eq!(went("/list.tar.gz"), "list (1).tar.gz");
+        assert_eq!(went("/list.tar.gz"), "list (2).tar.gz");
+        assert_eq!(went("/list"), "list");
+        // The web view chose it there itself.
+        assert_eq!(went(dir.join("b.csv").to_str().unwrap()), "b.csv");
     }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {

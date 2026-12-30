@@ -128,6 +128,11 @@ fn main() {
                 reply(&mut stream, "200 OK", "running");
             }
             "/job" => reply(&mut stream, "200 OK", &job.state()),
+            "/goc-example-smoke.html" => reply(
+                &mut stream,
+                "200 OK\r\nContent-Disposition: attachment",
+                "a file",
+            ),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

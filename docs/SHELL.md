@@ -146,7 +146,9 @@ what it leaves behind through its process group.
   Google, unless the app sets `OutsideLinks::NewWindow`; then they do nothing.
   Whatever the app says, the window never goes there. Opening the browser
   happens only while the window is in front, at most once in 2 seconds and 5
-  times a minute. Downloads come only from the server in use.
+  times a minute. Downloads come only from the server in use, and go to
+  the Downloads folder, which then opens. Where a Linux system has none set, that
+  is `~/Downloads`.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it
   stops by itself the window says so, and Retry goes back to the page that was
