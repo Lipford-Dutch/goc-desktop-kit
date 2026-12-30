@@ -49,7 +49,6 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                         }
                     };
                     #[cfg(target_os = "macos")]
-                    #[cfg(target_os = "macos")]
                     let from_the_dock = ["--smoke-box", "--smoke-download", "--smoke-question"];
                     #[cfg(target_os = "macos")]
                     if std::env::args().any(|a| from_the_dock.contains(&a.as_str())) {
@@ -614,26 +613,33 @@ fn click_download(d: &Driver, path: &str) -> Result<(), String> {
 /// to the front just then and get the key instead: then it is pressed again.
 #[cfg(windows)]
 fn press_link(d: &Driver) -> Result<(), String> {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_RETURN,
-    };
     d.js("window.__pressed = false; __link.addEventListener('click', () => { window.__pressed = true; }); 0");
     for _ in 0..10 {
-        if let Some(win) = d.app.get_webview_window("main") {
-            let _ = win.set_focus();
-            let _ = AsRef::<tauri::Webview>::as_ref(&win).set_focus();
-        }
         d.js("__link.focus(); 0");
-        thread::sleep(Duration::from_millis(500));
-        for how in [0, KEYEVENTF_KEYUP] {
-            unsafe { keybd_event(VK_RETURN as u8, 0, how, 0) };
-        }
+        press(d, true);
         thread::sleep(Duration::from_millis(500));
         if d.js("window.__pressed") == true {
             return Ok(());
         }
     }
     Err("the link could not be pressed".into())
+}
+
+/// Enter or Escape, for whatever has the focus in the window.
+#[cfg(windows)]
+fn press(d: &Driver, enter: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYEVENTF_KEYUP, VK_ESCAPE, VK_RETURN,
+    };
+    if let Some(win) = d.app.get_webview_window("main") {
+        let _ = win.set_focus();
+        let _ = AsRef::<tauri::Webview>::as_ref(&win).set_focus();
+    }
+    thread::sleep(Duration::from_millis(500));
+    let key = if enter { VK_RETURN } else { VK_ESCAPE } as u8;
+    for how in [0, KEYEVENTF_KEYUP] {
+        unsafe { keybd_event(key, 0, how, 0) };
+    }
 }
 
 /// Where downloads go, what they are called there, and what is said when one
@@ -1225,17 +1231,7 @@ fn button(
 
 #[cfg(windows)]
 fn answer(d: &Driver, yes: bool) {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        keybd_event, KEYEVENTF_KEYUP, VK_ESCAPE, VK_RETURN,
-    };
-    if let Some(win) = d.app.get_webview_window("main") {
-        let _ = win.set_focus();
-    }
-    thread::sleep(Duration::from_millis(500));
-    let key = if yes { VK_RETURN } else { VK_ESCAPE } as u8;
-    for how in [0, KEYEVENTF_KEYUP] {
-        unsafe { keybd_event(key, 0, how, 0) };
-    }
+    press(d, yes);
 }
 
 #[cfg(not(target_os = "macos"))]
