@@ -4,6 +4,8 @@ import base64
 import json
 import os
 import plistlib
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,7 +65,20 @@ class Entitlements(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as f:
             f.write(plistlib.dumps(asked))
             f.flush()
-            return entitlements.read(f.name)
+            return entitlements.read(Path(f.name).parent, Path(f.name).name)
+
+    def test_the_file_is_one_of_the_app_s_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            (app / "desktop").mkdir(parents=True)
+            for file in (Path(tmp) / "outside.plist", app / "desktop/mac.plist"):
+                file.write_bytes(plistlib.dumps({self.JIT: True}))
+            (app / "link.plist").symlink_to("../outside.plist")
+            self.assertTrue(entitlements.read(app, "desktop/mac.plist"))
+            self.assertTrue(entitlements.read(app, "desktop/../desktop/mac.plist"))
+            for path in ("../outside.plist", "link.plist", str(Path(tmp) / "outside.plist")):
+                with self.assertRaises(SystemExit, msg=path):
+                    entitlements.read(app, path)
 
     def test_only_what_the_kit_knows_is_signed_with(self):
         self.assertEqual(plistlib.loads(base64.b64decode(self.read({self.JIT: True}))), {self.JIT: True})
@@ -96,6 +111,67 @@ class Entitlements(unittest.TestCase):
         for case in [(jit, {}, {}), ({}, jit, {}), (jit, jit, jit)]:
             with self.assertRaises(SystemExit, msg=case):
                 self.check(*case)
+
+
+class Compare(unittest.TestCase):
+    """The workflow's Compare step, with the environment it really gets."""
+
+    # Stand-ins for the tools of each system: an installer with one file in it.
+    TOOLS = {
+        "gh": """while [ $# -gt 0 ]; do case "$1" in --dir) d="$2";; --pattern) p="$2";; esac; shift; done
+printf '#!/bin/sh\\nmkdir -p squashfs-root/usr && echo old > squashfs-root/usr/old\\n' > "$d/$p" """,
+        "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr" && echo old > "$3/usr/old"; else echo "Package: app"; fi',
+        "hdiutil": """[ "$1" = attach ] || exit 0
+while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
+mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s /Applications "$m/Applications" """,
+        "plutil": "echo plist",
+        "file": "echo Mach-O 64-bit executable",
+        "codesign": "echo '<key>com.apple.security.cs.allow-jit</key>' >&2",
+        "cygpath": 'echo "$2"',
+        "pwsh": 'mkdir -p "$TARGET" && echo old > "$TARGET/old" && echo signature',
+    }
+
+    def step(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text()
+        step = workflow.split("      - name: Compare with ")[1].split("\n      - ")[0]
+        names = re.findall(r"^          (\w+): ", step.split("        env:\n")[1], re.M)
+        return names, re.search(r"^        run: (.*)$", step, re.M).group(1)
+
+    def compare(self, platform, kinds):
+        names, run = self.step()
+        given = {"GH_TOKEN": "x", "COMPARE_WITH": "v1.2.3", "PREFIX": "App", "PLATFORM": platform}
+        self.assertLessEqual(set(names), set(given), "the test does not know what the step gets")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "scripts").symlink_to(SCRIPTS)
+            (tmp / "tools").mkdir()
+            system = {"macos": "Darwin", "windows": "MINGW64_NT", "linux": "Linux"}[platform]
+            for name, script in {**self.TOOLS, "uname": f"echo {system}"}.items():
+                (tmp / "tools" / name).write_text(f"#!/bin/bash\n{script}\n")
+                (tmp / "tools" / name).chmod(0o755)
+            (tmp / "described").mkdir()
+            for kind in kinds:
+                (tmp / f"described/{kind}.txt").write_text("new\n")
+            env = {name: given[name] for name in names} | {
+                "PATH": f"{tmp}/tools:{os.environ['PATH']}",
+                "GITHUB_REPOSITORY": "o/r",
+                "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+            }
+            done = subprocess.run(run, shell=True, cwd=tmp, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return (tmp / "summary").read_text()
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+    def test_it_describes_an_older_release_on_every_system(self):
+        for platform, kinds in {"linux": ["deb", "appimage"], "macos": ["dmg"], "windows": ["windows"]}.items():
+            with self.subTest(platform):
+                summary = self.compare(platform, kinds)
+                for kind in kinds:
+                    self.assertIn(f"### {kind}.txt: v1.2.3 (-) and this build (+)", summary)
+                self.assertIn("+new", summary)
+                self.assertRegex(summary, r"(?m)^-.*old$")
+                # What an older release was allowed is shown, not refused.
+                self.assertEqual("allow-jit" in summary, platform == "macos")
 
 
 class ResolveRelease(unittest.TestCase):

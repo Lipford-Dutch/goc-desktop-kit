@@ -111,6 +111,7 @@ workflows. Without it the kit makes the release itself.
 ## Proving a change
 
 Start a dry run with `compare_with` set to the last release. Each check job's
-summary shows every file, name, signature and setting that differs from that
-release. Signed files and compiled programs always differ in their hashes;
+summary shows every file, name, signature, entitlement and setting that differs
+from that release. The older release is only described: it may be from before a
+rule the new one must meet. Signed files and compiled programs always differ in their hashes;
 names, identifiers, publisher and the list of files should not.

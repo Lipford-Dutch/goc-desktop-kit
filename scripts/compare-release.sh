@@ -19,7 +19,7 @@ for name in "${names[@]}"; do
   gh release download "$COMPARE_WITH" --repo "$GITHUB_REPOSITORY" --dir "$old" \
     --pattern "$PREFIX-$COMPARE_WITH-$name"
 done
-VERSION="" SIGNED=true bash "$here/check-installers.sh" "$old" "$new/$COMPARE_WITH"
+bash "$here/check-installers.sh" "$old" "$new/$COMPARE_WITH" describe
 for described in "$new"/*.txt; do
   name="$(basename "$described")"
   {

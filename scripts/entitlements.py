@@ -1,6 +1,6 @@
 """What the hardened runtime of macOS lets an app's programs do.
 
-entitlements.py read <file>            checks an app's file, prints it for the signing job
+entitlements.py read <app> <file>      checks a file of the app's, prints it for the signing job
 entitlements.py write <file>           writes what `read` printed, given in $ENTITLEMENTS
 entitlements.py check <app>            fails unless every program has those, and no library any"""
 
@@ -20,8 +20,12 @@ ALLOWED = {
 }
 
 
-def read(path):
-    with open(path, "rb") as f:
+def read(app, path):
+    app = Path(app).resolve(strict=True)
+    file = (app / path).resolve()
+    if not file.is_relative_to(app):
+        sys.exit(f"::error::{path} is not in the app")
+    with open(file, "rb") as f:
         asked = plistlib.load(f)
     if not isinstance(asked, dict) or not asked:
         sys.exit(f"::error::{path} asks for nothing")
@@ -57,9 +61,9 @@ def check(app):
 
 
 if __name__ == "__main__":
-    command, path = sys.argv[1:]
+    command, *paths, path = sys.argv[1:]
     if command == "read":
-        print(read(path))
+        print(read(*paths, path))
     elif command == "write":
         Path(path).write_bytes(given())
     elif command == "check":

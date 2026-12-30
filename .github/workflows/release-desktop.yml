@@ -122,7 +122,7 @@ jobs:
         env:
           ENTITLEMENTS_FILE: ${{ inputs.entitlements }}
         run: |
-          plist="$(python3 kit/scripts/entitlements.py read "app/$ENTITLEMENTS_FILE")"
+          plist="$(python3 kit/scripts/entitlements.py read app "$ENTITLEMENTS_FILE")"
           echo "plist=$plist" >> "$GITHUB_OUTPUT"
       - name: Check that the app says how to stage and start its server
         env:

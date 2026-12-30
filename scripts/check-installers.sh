@@ -1,14 +1,19 @@
 #!/usr/bin/env bash
 # Opens each installer the way a person's computer would, checks it, and
 # writes what is in it to <out>/<kind>.txt for comparing with another release.
-# Usage: check-installers.sh <folder of installers> <out>
+# Usage: check-installers.sh <folder of installers> <out> [describe]
+# With `describe` it only writes what is in them: a release from before a rule
+# may break it. Otherwise these must be set:
 # VERSION: what they must be (empty: not checked). SIGNED: true if they must
 # have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
 # that starts its server from a folder of installed files. ENTITLEMENTS: what
 # its Mac programs must have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
-dist="$1" out="$2"
+dist="$1" out="$2" checking=true
+if [ "${3:-}" = describe ]; then
+  checking=false VERSION="" SIGNED=false
+fi
 work="$(mktemp -d)"
 mkdir -p "$out"
 
@@ -26,6 +31,7 @@ check_version() {
 
 # <installed app> <folder of the app's own files, as Tauri names it to the app>
 check_programs() {
+  "$checking" || return 0
   python3 "$(dirname "$0")/check_links.py" "$1" "$2/resources"
   echo "Starting the server from $2"
   if [ "$(uname -s)" = Darwin ]; then
@@ -43,7 +49,7 @@ for deb in "$dist"/*.deb; do
   dpkg-deb -x "$deb" "$root"
   check_version "$(dpkg-deb -f "$deb" Version)" "$(basename "$deb")"
   { dpkg-deb -f "$deb" | grep -v '^Installed-Size'; echo; list_files "$root"; } > "$out/deb.txt"
-  check_programs "$root" "$root/usr/lib/$PRODUCT"
+  check_programs "$root" "$root/usr/lib/${PRODUCT:-}"
 done
 
 for image in "$dist"/*.AppImage; do
@@ -51,7 +57,7 @@ for image in "$dist"/*.AppImage; do
   chmod +x "$work/image"
   (cd "$work" && ./image --appimage-extract > /dev/null)
   list_files "$work/squashfs-root" > "$out/appimage.txt"
-  check_programs "$work/squashfs-root" "$work/squashfs-root/usr/lib/$PRODUCT"
+  check_programs "$work/squashfs-root" "$work/squashfs-root/usr/lib/${PRODUCT:-}"
 done
 
 for dmg in "$dist"/*.dmg; do
@@ -64,8 +70,10 @@ for dmg in "$dist"/*.dmg; do
   app="${apps[0]}"
   [ "$(readlink "$mount/Applications")" = /Applications ] || fail "no Applications link"
   check_version "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" "$(basename "$app")"
-  codesign --verify --deep --strict "$app"
-  python3 "$(dirname "$0")/entitlements.py" check "$app"
+  if "$checking"; then
+    codesign --verify --deep --strict "$app"
+    python3 "$(dirname "$0")/entitlements.py" check "$app"
+  fi
   if [ "$SIGNED" = true ]; then
     xcrun stapler validate "$app"
     xcrun stapler validate "$dmg"
