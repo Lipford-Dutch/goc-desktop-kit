@@ -1415,6 +1415,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn has_step_folder(dir: &crate::files::tests::TempDir) -> bool {
+        std::fs::read_dir(dir.0.join("data"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("step-says"))
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_step_that_fails_can_say_why_in_a_sentence_of_its_own() {
         let dir = crate::files::tests::TempDir::new();
@@ -1423,7 +1431,7 @@ mod tests {
             let failed = start_local(&state, 0, || {}, |_, _| {});
             assert!(state.runtime().settle(&state, failed).is_none());
             state.wait_for_stops();
-            assert!(!dir.0.join("data/step-says").exists());
+            assert!(!has_step_folder(&dir));
             let message = state.runtime().message.clone();
             let see = format!(" See {}.", dir.0.join("data/app.log").display());
             message.strip_suffix(&see).unwrap().to_string()
@@ -1464,7 +1472,7 @@ mod tests {
         );
         assert!(start_local(&state, 0, || {}, |_, _| {}).is_ok());
         soon("the server runs", || log(&dir).contains("none"));
-        assert!(!dir.0.join("data/step-says").exists());
+        assert!(!has_step_folder(&dir));
         state.runtime().stop_for_quit(&state.life);
         state.wait_for_stops();
         assert!(!log(&dir).contains("Well."));

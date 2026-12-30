@@ -65,7 +65,7 @@ code but 0:
     The data is from a newer version. Install that one, then press Retry.
 
 The window shows it as it is, followed by "See (the log)." It is in the log too,
-with the exit code.
+with the exit code. End the sentence with a full stop, since another follows it.
 
 - **These are the app's words, not the shell's.** The shell does not change,
   shorten or translate them, so the app answers for them. Keith reviews the
@@ -73,11 +73,14 @@ with the exit code.
 - It is one line of plain text in UTF-8, at most 300 characters, and may end in
   a line break. Markup is shown as typed. With anything else, or nothing, the
   window shows the shell's own sentence ("Could not get (name) ready") instead.
+  Spaces and characters that draw nothing count as nothing.
 - Write into the file that is there. The shell reads the one it made, once,
   after the step has ended. A link or another file put in its place, as a tool
   that saves by renaming does, is not read.
 - It is not read if the step ends with exit code 0, takes too long, or is
-  stopped by a quit or a move to another server.
+  stopped by a quit or a move to another server. A step that something else
+  kills, such as `kill` or the system when memory runs out, counts as one that
+  failed, so what it wrote is shown.
 - Only the step gets the variable, not the server. It may be missing, if the
   shell could not make the file; the step has to work without it.
 
