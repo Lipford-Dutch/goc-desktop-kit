@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -50,10 +51,12 @@ struct Failed {
     own_since: Option<SystemTime>,
 }
 
-/// Why a download failed. The web view knows and wry does not pass it on, so
-/// this is what the shell finds out itself.
+/// Why a download failed. Windows says. On macOS and Linux the web view knows
+/// and wry does not pass it on, so there the shell finds out what it can.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Cause {
+pub enum Cause {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Connection,
     /// The app may not write to the folder.
     Folder,
     Disk,
@@ -141,6 +144,8 @@ pub struct Downloads {
     dir: Option<PathBuf>,
     pending: Mutex<Vec<Pending>>,
     boxes: Mutex<Boxes>,
+    /// The shell itself hears how each one ends, and wry is not listened to.
+    pub watched: AtomicBool,
 }
 
 impl Downloads {
@@ -151,6 +156,7 @@ impl Downloads {
             dir: known.or_else(|| Some(home?.join("Downloads"))),
             pending: Mutex::default(),
             boxes: Mutex::default(),
+            watched: AtomicBool::default(),
         }
     }
 
@@ -226,6 +232,21 @@ impl Downloads {
             file: p.file.clone(),
             own_since: (p.fresh && !p.unsure).then_some(p.begun),
         }))
+    }
+
+    /// The web view tries again to download what goes to `first`, and was just
+    /// given `now` for it. False if either is not known, and then it goes there.
+    #[cfg(any(windows, test))]
+    pub fn goes_on(&self, first: &Path, now: &Path) -> bool {
+        let mut pending = self.pending.lock().unwrap();
+        let find = |file: &Path| pending.iter().position(|p| !p.over && p.file == file);
+        match (find(first), find(now)) {
+            (Some(old), Some(new)) if old != new => {
+                pending.remove(new);
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Another download may have this name again.
@@ -304,20 +325,21 @@ pub fn requested(
     }
 }
 
-/// A download is done, or has failed.
+/// A download is done, or has failed because of `cause`.
 pub fn finished(
     handle: &AppHandle,
     state: &AppState,
     url: &Url,
     path: Option<&Path>,
     success: bool,
+    cause: Cause,
 ) {
     let quitting = state.is_quitting();
     match state.downloads.end(url, path, success) {
         End::Saved(file) if !quitting => reveal(&file),
         End::Failed(download) => {
             let (handle, state, url) = (handle.clone(), state.clone(), url.clone());
-            let clean_up = move || clean_up(&handle, &state, url, download);
+            let clean_up = move || clean_up(&handle, &state, url, download, cause);
             if quitting {
                 clean_up();
             } else {
@@ -330,12 +352,18 @@ pub fn finished(
 }
 
 /// After a download that failed: removes the part that arrived, and says so.
-fn clean_up(handle: &AppHandle, state: &AppState, source: Url, download: Option<Failed>) {
+fn clean_up(
+    handle: &AppHandle,
+    state: &AppState,
+    source: Url,
+    download: Option<Failed>,
+    cause: Cause,
+) {
     // One that never began, such as one from another site, is not looked into.
-    let look = download.is_some() && !state.is_quitting();
+    let look = cause == Cause::Unknown && download.is_some() && !state.is_quitting();
     let dir = state.downloads.dir.as_deref().filter(|_| look);
     // While the part is there: without it a full disk has room again.
-    let cause = dir.map_or(Cause::Unknown, cause_in);
+    let cause = dir.map_or(cause, cause_in);
     let left = download.as_ref().is_some_and(|d| {
         let left = d.remove_part();
         state.downloads.forget(&d.file);
@@ -350,6 +378,7 @@ fn clean_up(handle: &AppHandle, state: &AppState, source: Url, download: Option<
     let why = match cause {
         Cause::Folder => ": the app may not write there",
         Cause::Disk => ": the disk is full",
+        Cause::Connection => ": the connection to the server was lost",
         Cause::Unknown => "",
     };
     failed(handle, state, message, why);
@@ -445,6 +474,7 @@ fn sentence(message: &Message, app: &str, mac: bool) -> String {
     };
     let folder = format!("that {app} may use that folder{place}");
     let check = match message.cause {
+        Cause::Connection => "the connection to the server".into(),
         Cause::Folder => folder,
         Cause::Disk => "that the disk has room".into(),
         Cause::Unknown => {
@@ -701,6 +731,22 @@ mod tests {
     }
 
     #[test]
+    fn one_that_is_tried_again_keeps_its_name() {
+        let home = TempDir::new();
+        let downloads = Downloads::new(Some(home.0.clone()), None);
+        let first = part(&downloads, "/a", "x.csv");
+        let mut again = home.0.join("x.csv");
+        downloads.begin(&url("/a"), &mut again).unwrap();
+        assert_eq!(again, home.0.join("x (1).csv"));
+        assert!(downloads.goes_on(&first, &again));
+        assert!(!downloads.goes_on(&first, &again));
+        assert_eq!(part(&downloads, "/b", "x.csv"), again);
+        // Only one of that address is left, so it is known which failed.
+        assert!(!fail(&downloads, "/a").remove_part());
+        assert!(!first.exists() && again.exists());
+    }
+
+    #[test]
     fn what_may_be_another_file_is_left_and_that_is_said() {
         let home = TempDir::new();
         let downloads = Downloads::new(Some(home.0.clone()), None);
@@ -830,6 +876,10 @@ mod tests {
         assert_eq!(
             says(Cause::Unknown, true, true),
             "the connection to the server, that Test may use that folder (System Settings > Privacy & Security > Files and Folders), and that the disk has room, then try again. Part of the file may be in your Downloads folder."
+        );
+        assert_eq!(
+            says(Cause::Connection, false, false),
+            "the connection to the server, then try again."
         );
         assert_eq!(
             says(Cause::Folder, false, false),

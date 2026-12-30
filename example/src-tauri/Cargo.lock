@@ -1285,6 +1285,8 @@ dependencies = [
  "tauri-plugin",
  "tauri-plugin-single-instance",
  "url",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
 ]
 

@@ -22,6 +22,8 @@ mod resources;
 mod says;
 mod server;
 mod store;
+#[cfg(windows)]
+mod win_downloads;
 
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;

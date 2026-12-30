@@ -1,6 +1,6 @@
 //! The window, and moving between servers.
 
-use crate::downloads::{self, spawn_and_forget, Downloads};
+use crate::downloads::{self, spawn_and_forget, Cause, Downloads};
 use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::lock::Lock;
@@ -1068,13 +1068,19 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
                     downloads::requested(app, &for_download, &url, destination)
                 }
                 DownloadEvent::Finished { url, path, success } => {
-                    downloads::finished(app, &for_download, &url, path.as_deref(), success);
+                    // On Windows the shell listens itself.
+                    if !for_download.downloads.watched.load(Ordering::SeqCst) {
+                        let (path, cause) = (path.as_deref(), Cause::Unknown);
+                        downloads::finished(app, &for_download, &url, path, success, cause);
+                    }
                     true
                 }
                 _ => true,
             }
         })
         .build()?;
+    #[cfg(windows)]
+    crate::win_downloads::watch(&window, state)?;
 
     let focused = Arc::clone(&state.focused);
     focused.store(window.is_focused().unwrap_or(false), Ordering::SeqCst);

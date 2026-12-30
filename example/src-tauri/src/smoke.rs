@@ -661,6 +661,20 @@ fn downloads(d: &Driver) -> Result<(), String> {
                 both[1],
             ])
         })?;
+        // Here the web view tries again by itself.
+        #[cfg(windows)]
+        {
+            click_download(d, "/save-cut-once")?;
+            eventually("one that is tried again keeps its name", || {
+                there(&[
+                    "goc example at once (1).csv",
+                    "goc example at once.csv",
+                    "goc example cut once.csv",
+                    both[0],
+                    both[1],
+                ])
+            })?;
+        }
         failed_downloads(d)
     })();
     let files = download_files(d)?;

@@ -15,6 +15,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><title>Example server</title></head>\
 <body style=\"font-family: system-ui; margin: 3rem\"><h1>It works</h1>\
@@ -100,15 +101,30 @@ fn save_as(stream: &mut TcpStream, name: &str, seconds: u64, broken: bool) {
     let _ = stream.write_all(last.as_bytes());
 }
 
-/// A download whose connection is lost before all of it is there.
+/// A download whose connection is lost before all of it is there. With a tag the
+/// web view on Windows keeps the part, to go on from there.
 fn cut_off(stream: &mut TcpStream) {
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut off.csv\"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut off.csv\"\r\nETag: \"1\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
     );
     let _ = stream.write_all(&[b'a'; 500]);
     let _ = stream.flush();
     std::thread::sleep(std::time::Duration::from_secs(2));
+}
+
+/// The first time it is cut off, and then it is all there.
+fn cut_off_once(stream: &mut TcpStream) {
+    static CUT: AtomicBool = AtomicBool::new(false);
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut once.csv\"\r\nContent-Length: 6\r\nConnection: close\r\n\r\na "
+    );
+    let _ = stream.flush();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    if CUT.swap(true, Ordering::SeqCst) {
+        let _ = stream.write_all(b"file");
+    }
 }
 
 fn main() {
@@ -169,6 +185,7 @@ fn main() {
                 save_as(&mut stream, "goc example contacts & notes.csv", 4, true)
             }
             "/save-cut" => cut_off(&mut stream),
+            "/save-cut-once" => cut_off_once(&mut stream),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }
