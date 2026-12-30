@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -389,7 +389,7 @@ impl ServerProcess {
         let this = Arc::clone(self);
         thread::spawn(move || {
             let how = loop {
-                match this.child.lock().unwrap().try_wait() {
+                match has_ended(&mut this.child.lock().unwrap()) {
                     Ok(Some(status)) => break status.to_string(),
                     Ok(None) => {}
                     Err(e) => break format!("unknown: {e}"),
@@ -400,6 +400,7 @@ impl ServerProcess {
             this.changed.notify_all();
             on_end(&this, how);
             this.end_rest();
+            let _ = this.child.lock().unwrap().wait();
             this.end.lock().unwrap().all = true;
             this.changed.notify_all();
         });
@@ -434,11 +435,11 @@ impl ServerProcess {
         self.wait_until(timeout, |end| end.how.is_some())
     }
 
-    /// Runs `act` only while the process has not been waited for, so its pid
-    /// cannot have gone to another process.
+    /// Runs `act` only while the process has not ended, and so cannot have been
+    /// waited for: its pid has not gone to another process.
     fn while_running(&self, act: impl FnOnce(&mut Child)) {
         let mut child = self.child.lock().unwrap();
-        if matches!(child.try_wait(), Ok(None)) {
+        if matches!(has_ended(&mut child), Ok(None)) {
             act(&mut child);
         }
     }
@@ -490,6 +491,40 @@ impl ServerProcess {
     }
 }
 
+/// How a process ended, if it has, without waiting for it. Until that is done
+/// the system keeps its number, so what it left in its group can be ended by
+/// that number and nothing else can.
+#[cfg(unix)]
+fn has_ended(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    use std::os::unix::process::ExitStatusExt;
+    // SAFETY: zeros are a valid siginfo_t, and waitid only writes to it.
+    let (done, info) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let how = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+        (libc::waitid(libc::P_PID, child.id(), &mut info, how), info)
+    };
+    if done != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: waitid fills in both, or leaves the zeros if it has not ended.
+    let (pid, status) = unsafe { (info.si_pid(), info.si_status()) };
+    if pid == 0 {
+        return Ok(None);
+    }
+    // Put together again as `wait` gives it.
+    Ok(Some(ExitStatus::from_raw(match info.si_code {
+        libc::CLD_EXITED => (status & 0xff) << 8,
+        libc::CLD_DUMPED => status | 0x80,
+        _ => status,
+    })))
+}
+
+/// An open handle keeps the number, and `Child` has one.
+#[cfg(windows)]
+fn has_ended(child: &mut Child) -> std::io::Result<Option<ExitStatus>> {
+    child.try_wait()
+}
+
 fn quiet(program: &str) -> Option<Command> {
     let mut command = Command::new(system_program(program)?);
     #[cfg(windows)]
@@ -526,23 +561,54 @@ fn kill_tree(pid: u32) {
     }
 }
 
-/// Ends what a server left in its group when it ended: asks, then kills. While
-/// one of them lives, no other process or group is given the group's number.
+/// Ends what a server left in its group when it ended: asks, then kills. No
+/// other process or group is given the group's number while one of them lives,
+/// or while the server has not been waited for. A server an earlier run left is
+/// not this app's to wait for; there only the first holds.
 #[cfg(unix)]
 fn end_group(pid: u32) {
-    let group = format!("-{pid}");
-    if !signal("0", &group) {
+    if !group_runs(pid) {
         return;
     }
+    let group = format!("-{pid}");
     signal("TERM", &group);
     let deadline = Instant::now() + REST_GRACE;
-    while signal("0", &group) {
+    while group_runs(pid) {
         if Instant::now() >= deadline {
             signal("KILL", &group);
             return;
         }
         thread::sleep(POLL);
     }
+}
+
+/// Whether anything in the group still runs. One that has ended and was not
+/// waited for does not, but Linux lets it be signalled as if it did.
+#[cfg(target_os = "linux")]
+fn group_runs(group: u32) -> bool {
+    let runs = |stat: String| {
+        // After the name, which may hold anything: the state, the group as the
+        // 3rd field, and how many threads as the 18th. Of a program whose first
+        // thread ended before the others, the state is that of the first.
+        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        let state = fields.next()?;
+        let same = fields.nth(1)? == group.to_string();
+        let threads: u32 = fields.nth(14)?.parse().ok()?;
+        Some(same && (!matches!(state, "Z" | "X") || threads > 1))
+    };
+    let Ok(processes) = fs::read_dir("/proc") else {
+        return signal("0", &format!("-{group}"));
+    };
+    processes
+        .flatten()
+        .filter_map(|entry| fs::read_to_string(entry.path().join("stat")).ok())
+        .any(|stat| runs(stat).unwrap_or(false))
+}
+
+/// macOS refuses to signal a group in which all have ended.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn group_runs(group: u32) -> bool {
+    signal("0", &format!("-{group}"))
 }
 
 /// Windows has no groups, and no way to ask. A job holds a process and all it
@@ -1207,6 +1273,16 @@ mod tests {
             assert!(server.wait(LONG));
         }
 
+        /// As `ps` shows it: "Z" for one that ended and was not waited for,
+        /// nothing for one that is gone.
+        fn state(pid: &str) -> String {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&ps.stdout).trim().to_string()
+        }
+
         /// Fails if `pid` still runs. One that was killed may take a moment to
         /// go (macOS shows it in state E), and keeps its number until its
         /// parent has taken note, which for an orphan is the system: it still
@@ -1214,11 +1290,7 @@ mod tests {
         fn assert_ended(pid: &str) {
             let since = Instant::now();
             loop {
-                let ps = Command::new("ps")
-                    .args(["-o", "stat=", "-p", pid])
-                    .output()
-                    .unwrap();
-                let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+                let state = state(pid);
                 if state.is_empty() || state.starts_with('Z') {
                     return;
                 }
@@ -1278,6 +1350,48 @@ mod tests {
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
             assert_ended(&left);
+        }
+
+        #[test]
+        fn a_server_keeps_its_number_until_what_it_started_has_ended() {
+            let dir = TempDir::new();
+            let stubborn = "(trap '' TERM; echo up; while :; do sleep 0.05; done) & echo child $!";
+            let script = format!("{stubborn}; sleep 0.3; exit 3");
+            let server = start(&dir, &script, StopMethod::Terminate(LONG));
+            let (own, left) = (server.pid.to_string(), child(&dir));
+            assert!(server.wait(LONG));
+            let (own_state, left_state) = (state(&own), state(&left));
+            server.stop();
+            assert!(!left_state.is_empty() && !left_state.starts_with('Z'));
+            assert!(
+                own_state.starts_with('Z'),
+                "another program could have its number: {own_state:?}"
+            );
+            assert_eq!(state(&own), "", "it was never waited for");
+            assert_ended(&left);
+        }
+
+        #[test]
+        fn a_server_that_leaves_nothing_is_done_at_once() {
+            for script in ["exit 0", "exec sleep 600"] {
+                let dir = TempDir::new();
+                let server = start(&dir, script, StopMethod::Terminate(LONG));
+                let begun = Instant::now();
+                server.stop();
+                assert!(begun.elapsed() < REST_GRACE, "{script}: waited for nothing");
+                assert!(server.end.lock().unwrap().all);
+            }
+        }
+
+        #[test]
+        fn how_a_server_ended_is_said_as_the_system_says_it() {
+            for script in ["exit 0", "exit 255", "kill -TERM $$", "kill -KILL $$"] {
+                let dir = TempDir::new();
+                let server = start(&dir, script, StopMethod::Terminate(LONG));
+                assert!(server.wait(LONG));
+                let status = shell(script).status().unwrap().to_string();
+                assert_eq!(server.ended(), Some(status), "{script}");
+            }
         }
 
         #[test]
