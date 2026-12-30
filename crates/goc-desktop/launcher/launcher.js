@@ -30,6 +30,11 @@
     return profile.url ? profile.name + " · " + profile.url : profile.name;
   }
 
+  // A command's reply can come after news the shell sent later.
+  function take(next) {
+    if (!state || next.serial > state.serial) state = next;
+  }
+
   function render() {
     var profile = state.active_profile;
     var remote = profile.mode === "remote";
@@ -154,7 +159,7 @@
   // wrong; the page otherwise stays as it was.
   function run(command, args, onError) {
     return call(command, args).then(function (next) {
-      if (next) state = next;
+      if (next) take(next);
       render();
       return true;
     }, function (err) {
@@ -212,7 +217,7 @@
   function returnToActive() { return call("return_to_active").catch(listError); }
 
   window.__desktopState = function (next) {
-    state = next;
+    take(next);
     render();
   };
 
