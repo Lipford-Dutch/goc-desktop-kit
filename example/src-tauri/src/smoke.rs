@@ -179,6 +179,13 @@ fn run(d: &Driver) -> Result<(), String> {
         VIEW,
         &"view-error".into(),
     )?;
+    d.js(
+        "window.__TAURI_INTERNALS__.invoke('plugin:goc-desktop|get_state').then(state => {
+           window.__desktopState({ ...state, serial: 1, phase: 'connecting' });
+           window.__late = true; }); 0",
+    );
+    d.holds("news that comes late arrives", "window.__late === true")?;
+    d.until("and changes nothing", VIEW, &"view-error".into())?;
     d.js("document.getElementById('btn-use-local').click(); 0");
     d.holds("the local workspace opens again", ON_SERVER)?;
     d.until("at the address it had before", "location.origin", &home)?;

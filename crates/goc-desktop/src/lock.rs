@@ -180,7 +180,8 @@ mod tests {
             let (mut program, others) = thread::scope(|scope| {
                 let others = scope.spawn(|| {
                     let mut others = vec![waiting().spawn().unwrap()];
-                    while !done.load(Ordering::SeqCst) {
+                    // A Mac allows a person no more than a few thousand.
+                    while !done.load(Ordering::SeqCst) && others.len() < 200 {
                         others.push(waiting().spawn().unwrap());
                     }
                     others

@@ -13,6 +13,7 @@ use crate::server::{
 use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store, FILE_NAME};
 use crate::Shell;
 use serde::Serialize;
+use std::cell::Cell;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -62,6 +63,8 @@ struct Runtime {
     showing_server: bool,
     /// The page the window was on when the local server stopped by itself.
     resume: Option<Url>,
+    /// How many times the launcher was told how things are.
+    told: Cell<u64>,
 }
 
 /// What the app is, fixed from the start.
@@ -92,6 +95,9 @@ struct AppState {
 /// What the launcher page draws itself from.
 #[derive(Serialize)]
 struct Snapshot {
+    /// Counts up. The reply to a command can reach the page after news that was
+    /// sent later, and is then out of date.
+    serial: u64,
     phase: Phase,
     message: String,
     profiles: Vec<ServerProfile>,
@@ -117,6 +123,7 @@ impl Runtime {
             generation: 0,
             showing_server: false,
             resume: None,
+            told: Cell::new(0),
         }
     }
 
@@ -171,7 +178,9 @@ impl Runtime {
 
     fn snapshot(&self, http: HttpPolicy) -> Snapshot {
         let store = self.servers.get();
+        self.told.set(self.told.get() + 1);
         Snapshot {
+            serial: self.told.get(),
             phase: self.phase,
             message: self.message.clone(),
             profiles: store.profiles(),
