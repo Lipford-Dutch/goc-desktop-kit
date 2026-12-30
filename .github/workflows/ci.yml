@@ -53,6 +53,7 @@ jobs:
       - name: Lint the crate
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test the crate
+        timeout-minutes: 15
         run: cargo test --locked
       - name: The build left the committed permissions as they are
         run: git diff --exit-code

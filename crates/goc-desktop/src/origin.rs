@@ -114,15 +114,21 @@ fn disguised_host(typed: &str, host: &Host<&str>) -> bool {
     match host {
         // The parser also takes 127.1, 0x7f000001 and 2130706433.
         Host::Ipv4(ip) => typed_host != ip.to_string(),
-        // Only upper case may differ, except in an international name, which
-        // the parser turns into its xn-- form. One with no such label was a
-        // plain name in look-alike characters.
+        // Only upper case may differ, except in an international label, which
+        // the parser turns into its xn-- form.
         Host::Domain(name) if typed_host.is_ascii() => !typed_host.eq_ignore_ascii_case(name),
-        Host::Domain(name) => {
-            typed_host.contains('%') || !name.split('.').any(|label| label.starts_with("xn--"))
-        }
+        Host::Domain(_) => typed_host.contains('%') || typed_host.chars().any(stands_for_ascii),
         Host::Ipv6(_) => false,
     }
+}
+
+/// Whether the parser takes `c` for plain ASCII characters or drops it: a
+/// full-width letter, a ligature, a soft hyphen, another kind of full stop.
+/// A letter of an international name makes its label an xn-- one instead.
+fn stands_for_ascii(c: char) -> bool {
+    !c.is_ascii()
+        && Url::parse(&format!("https://a{c}a"))
+            .is_ok_and(|url| url.host_str().is_some_and(|host| !host.starts_with("xn--")))
 }
 
 fn join_origin(scheme: &str, host: &str, port: Option<u16>) -> String {
@@ -189,6 +195,16 @@ mod tests {
                 "https://xn--bcher-kva.example",
                 "https://xn--bcher-kva.example",
             ),
+            (
+                "https://App.BÜCHER.Example",
+                "https://app.xn--bcher-kva.example",
+            ),
+            ("https://straße.example", "https://xn--strae-oqa.example"),
+            (
+                "https://bu\u{308}cher.example",
+                "https://xn--bcher-kva.example",
+            ),
+            ("https://例え.テスト", "https://xn--r8jz45g.xn--zckzah"),
             ("https://[2001:DB8::1]:8443/", "https://[2001:db8::1]:8443"),
         ] {
             assert_eq!(check(input).as_deref(), Ok(origin), "{input}");
@@ -259,6 +275,14 @@ mod tests {
             "app%2Eexample.org",
             "ａpp.example.org",
             "ap\u{ad}p.example.org",
+            // Beside a genuine international label, or inside one.
+            "ａpp.bücher.example",
+            "ap\u{ad}p.bücher.example",
+            "bücher.ａpp.example",
+            "%61pp.bücher.example",
+            "ａpp-bücher.example",
+            "bü\u{ad}cher.example",
+            "bücher。example",
         ] {
             for scheme in ["http", "https"] {
                 for policy in [ThisComputer, PrivateNetworks] {

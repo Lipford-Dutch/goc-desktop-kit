@@ -448,6 +448,10 @@ fn kill_tree(pid: u32) {
 fn identity(pid: u32) -> Option<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // For a moment after a start the new process is still this program.
+    if fs::read_link("/proc/self/exe").is_ok_and(|own| own == exe) {
+        return None;
+    }
     let exe = exe.to_string_lossy();
     // An update replaces the program under a server that still runs.
     let exe = exe.strip_suffix(" (deleted)").unwrap_or(&exe);
@@ -526,9 +530,16 @@ impl Lifecycle {
         Ok(())
     }
 
+    /// Notes the server that is running, so that the next launch can end it if
+    /// this one does not get to.
     pub fn record(&self, server: &ServerProcess) {
-        let Some(identity) = identity(server.pid) else {
-            return;
+        let deadline = Instant::now() + Duration::from_secs(1);
+        let identity = loop {
+            match identity(server.pid) {
+                Some(identity) => break identity,
+                None if server.ended().is_some() || Instant::now() > deadline => return,
+                None => thread::sleep(Duration::from_millis(5)),
+            }
         };
         let record = Record {
             pid: server.pid,
@@ -611,7 +622,7 @@ impl Lifecycle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::files::tests::TempDir;
+    use crate::files::tests::{soon, TempDir};
 
     #[test]
     fn a_port_is_kept_while_it_is_free_in_both_file_formats() {
@@ -667,7 +678,7 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(!port_is_free(port));
         drop(listener);
-        assert!(port_is_free(port));
+        soon("the port is free", || port_is_free(port));
     }
 
     #[test]
@@ -770,8 +781,17 @@ mod tests {
                 port: listener.local_addr().unwrap().port(),
                 ..control()
             };
+            listener.set_nonblocking(true).unwrap();
             let answer = thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
+                let deadline = Instant::now() + LONG;
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(_) => assert!(Instant::now() < deadline, "nobody asked"),
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                };
+                stream.set_nonblocking(false).unwrap();
                 let mut request = [0u8; 512];
                 let n = stream.read(&mut request).unwrap();
                 let _ = stream.write_all(reply.as_bytes());
@@ -841,8 +861,7 @@ mod tests {
             let life = lifecycle(&dir);
             let (control, answer) = control_server("HTTP/1.1 200 OK\r\n\r\n", || {});
             let token = control.token.clone();
-            let server =
-                ServerProcess::start(shell("exec sleep 600"), method, control, &life.log).unwrap();
+            let server = ServerProcess::start(sleep(), method, control, &life.log).unwrap();
             server.watch(|_, _| {});
             life.record(&server);
             life.stop_leftover(method);
@@ -899,11 +918,16 @@ mod tests {
             Arc::new(life)
         }
 
-        fn sleeping(life: &Lifecycle) -> Arc<ServerProcess> {
+        /// Not through a shell: which program runs is part of what is recorded.
+        fn sleep() -> Command {
             let mut command = Command::new("/bin/sleep");
             command.arg("600");
+            command
+        }
+
+        fn sleeping(life: &Lifecycle) -> Arc<ServerProcess> {
             let server =
-                ServerProcess::start(command, StopMethod::Terminate(LONG), control(), &life.log)
+                ServerProcess::start(sleep(), StopMethod::Terminate(LONG), control(), &life.log)
                     .unwrap();
             server.watch(|_, _| {});
             server

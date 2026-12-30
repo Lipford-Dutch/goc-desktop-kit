@@ -424,6 +424,10 @@ fn start_local(
             return Err(format!("{name} stopped while starting ({how}). {see_log}"));
         }
         if is_ready(state, port) {
+            // Again: a start script may have become the server since.
+            if cfg!(unix) {
+                state.life.record(&server);
+            }
             state.current(generation)?.local_port = Some(port);
             return Ok((local_origin(port), launch.open_path));
         }
@@ -937,6 +941,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::files::tests::soon;
     use std::net::TcpListener;
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
@@ -966,7 +971,9 @@ mod tests {
         let closed = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = closed.local_addr().unwrap().port();
         drop(closed);
-        assert!(probe_remote(&format!("http://127.0.0.1:{port}")).is_err());
+        soon("a closed port is reported", || {
+            probe_remote(&format!("http://127.0.0.1:{port}")).is_err()
+        });
     }
 
     #[test]

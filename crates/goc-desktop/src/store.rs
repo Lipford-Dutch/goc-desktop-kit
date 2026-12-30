@@ -512,6 +512,27 @@ mod tests {
     }
 
     #[test]
+    fn a_disguised_address_is_not_added_edited_to_or_loaded() {
+        for bad in [
+            "https://127.1",
+            "https://ａpp.bücher.example",
+            "https://ap\u{ad}p.bücher.example",
+        ] {
+            let list = json!({"active_profile_id": "remote-a", "remote_profiles": [
+                {"id": "remote-a", "name": "A", "url": bad},
+                {"id": "remote-b", "name": "B", "url": "https://b.example"}
+            ]});
+            let (_dir, mut s) = with_file(&list.to_string());
+            assert_eq!(s.get().startup(), None, "{bad}");
+            assert_eq!(s.get().rejected_profiles[0].url, bad);
+            assert!(s.edit(|s, p| s.add("New", bad, p)).is_err(), "{bad}");
+            assert!(s.edit(|s, p| s.update("remote-b", "B", bad, p)).is_err());
+            assert_eq!(s.get().remote_profiles.len(), 1);
+            assert_eq!(s.get().remote_profiles[0].url, "https://b.example");
+        }
+    }
+
+    #[test]
     fn only_choosing_a_server_ends_the_wait_for_a_choice() {
         type Change = fn(&mut Store, HttpPolicy) -> Result<(), String>;
         let changes: [Change; 4] = [

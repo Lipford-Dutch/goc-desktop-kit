@@ -89,6 +89,16 @@ fn program_candidates(os: &str, name: &str, system_root: Option<&Path>) -> Vec<P
 pub(crate) mod tests {
     use super::*;
 
+    /// Waits for `done`. A port, for one, may stay open a moment after its
+    /// listener has gone, while other tests start processes.
+    pub fn soon(what: &str, done: impl Fn() -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !done() {
+            assert!(std::time::Instant::now() < deadline, "not in time: {what}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// A new folder that is removed when the test ends.
     pub struct TempDir(pub PathBuf);
 
