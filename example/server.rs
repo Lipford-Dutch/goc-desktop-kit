@@ -38,6 +38,10 @@ impl Job {
 fn stop(job: &Job) -> ! {
     job.step("running", "handed back");
     println!("stopping");
+    // For the smoke test: take a while over it.
+    if job.0.with_file_name("slow").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
     std::process::exit(0);
 }
 

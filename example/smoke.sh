@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs a built example app against itself, twice, and checks what it leaves
+# Runs a built example app against itself and checks what it leaves
 # behind. Usage: smoke.sh <path to goc-example-desktop>
 set -euo pipefail
 app="$1"
@@ -37,6 +37,22 @@ grep -q '"Nobody"' "$config/server-profiles.json" || fail "the added server was 
 test -s "$data/local-port" || fail "the port was not kept"
 test ! -e "$config/local-server.json" || fail "the record of the running server was left behind"
 
+# Opened again while it is quitting, it comes back once it is done.
+"$app" --smoke-relaunch || fail "the run that is opened again failed"
+for _ in $(seq 60); do
+  [ ! -e "$data/relaunched" ] || break
+  sleep 1
+done
+[ -e "$data/relaunched" ] || fail "opened again while quitting, the app did not come back"
+for _ in $(seq 20); do
+  running || break
+  sleep 1
+done
+! running || fail "the server is still running after the app came back and quit"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 4 ] || fail "the server was not asked to stop when the app was opened again"
+# Let the last of it go before the next run.
+sleep 2
+
 # On macOS Tauri will not say where the files of an app opened through a
 # symlink are, so from here on it runs that way.
 if [ "$(uname -s)" = Darwin ]; then
@@ -58,7 +74,7 @@ cat > "$config/server-profiles.json" <<'JSON'
 JSON
 "$app" --smoke-refused || fail "the run with a refused server failed"
 ! running || fail "the server is still running after the second run"
-[ "$(grep -c '^stopping$' "$data/example.log")" -eq 3 ] || fail "closing its input did not stop the server"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 5 ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
   grep -q "$kept" "$config/server-profiles.json" || fail "$kept was lost from the saved servers"
 done

@@ -84,6 +84,8 @@ struct AppState {
     outside: Arc<Mutex<OutsideOpens>>,
     focused: Arc<AtomicBool>,
     quitting: Arc<AtomicBool>,
+    /// The app was opened again while it was quitting.
+    reopen: Arc<AtomicBool>,
 }
 
 /// What the launcher page draws itself from.
@@ -103,6 +105,20 @@ struct Snapshot {
 }
 
 impl Runtime {
+    fn new(servers: SavedServers) -> Self {
+        Self {
+            servers,
+            phase: Phase::Idle,
+            message: String::new(),
+            active_origin: None,
+            local: None,
+            local_port: None,
+            generation: 0,
+            showing_server: false,
+            resume: None,
+        }
+    }
+
     /// Gives up on what is being opened. A server that has not answered yet is
     /// stopped; one that is ready keeps running.
     fn cancel_pending(&mut self, life: &Arc<Lifecycle>) {
@@ -112,6 +128,36 @@ impl Runtime {
         }
         if self.phase == Phase::Connecting {
             self.phase = Phase::Idle;
+        }
+    }
+
+    /// Takes in what opening a server came to. Returns where the window goes,
+    /// or none for the launcher, which then says what went wrong.
+    fn settle(
+        &mut self,
+        state: &AppState,
+        result: Result<(String, String), String>,
+    ) -> Option<Url> {
+        let ended = self.local.as_ref().is_some_and(|s| s.ended().is_some());
+        match result {
+            Ok((origin, path)) if !ended => {
+                self.phase = Phase::Connected;
+                self.message = String::new();
+                self.active_origin = Some(origin.clone());
+                let resume = self
+                    .resume
+                    .take()
+                    .filter(|url| canonical_http_origin(url).as_deref() == Some(&origin));
+                resume.or_else(|| Url::parse(&format!("{origin}{path}")).ok())
+            }
+            other => {
+                self.stop_local(&state.life);
+                self.phase = Phase::Failed;
+                self.message = other
+                    .err()
+                    .unwrap_or_else(|| stopped_message(state.fixed.name));
+                None
+            }
         }
     }
 
@@ -316,7 +362,14 @@ fn activate(handle: &AppHandle, state: &AppState, target: ServerProfile) {
                 }),
             None => match running_port.filter(|port| is_ready(&state, *port)) {
                 Some(port) => Ok((local_origin(port), "/".to_string())),
-                None => start_local(&handle, &state, generation),
+                None => {
+                    let (app, watched) = (handle.clone(), state.clone());
+                    start_local(&state, generation, move |server, how| {
+                        let (to, server) = (app.clone(), Arc::clone(server));
+                        let _ = app
+                            .run_on_main_thread(move || local_ended(&to, &watched, &server, &how));
+                    })
+                }
             },
         };
         let app = handle.clone();
@@ -335,27 +388,7 @@ fn finish(
         let Ok(mut rt) = state.current(generation) else {
             return;
         };
-        let ended = rt.local.as_ref().is_some_and(|s| s.ended().is_some());
-        match result {
-            Ok((origin, path)) if !ended => {
-                rt.phase = Phase::Connected;
-                rt.message = String::new();
-                rt.active_origin = Some(origin.clone());
-                let resume = rt
-                    .resume
-                    .take()
-                    .filter(|url| canonical_http_origin(url).as_deref() == Some(&origin));
-                resume.or_else(|| Url::parse(&format!("{origin}{path}")).ok())
-            }
-            other => {
-                rt.stop_local(&state.life);
-                rt.phase = Phase::Failed;
-                rt.message = other
-                    .err()
-                    .unwrap_or_else(|| stopped_message(state.fixed.name));
-                None
-            }
-        }
+        rt.settle(state, result)
     };
     match opened {
         Some(url) => show_server(handle, state, &url),
@@ -373,23 +406,25 @@ fn is_ready(state: &AppState, port: u16) -> bool {
 }
 
 /// Starts the bundled server and waits until it answers. Returns its origin
-/// and the path to open first.
+/// and the path to open first. `on_end` runs when the server ends.
 fn start_local(
-    handle: &AppHandle,
     state: &AppState,
     generation: u64,
+    on_end: impl FnOnce(&Arc<ServerProcess>, String) + Send + 'static,
 ) -> Result<(String, String), String> {
     let name = state.fixed.name;
     let method = state.fixed.server.stop_method();
     let see_log = format!("See {}.", state.life.log.path().display());
 
-    // Never beside a server that is still stopping, or one a crash left.
+    // Never beside a server that is still stopping, one a crash left, or that
+    // of another copy of the app.
     state.current(generation)?.stop_local(&state.life);
     if !state.life.wait_idle(method.timeout() + STOP_GRACE) {
         return Err("The previous local server is still stopping. Try again.".into());
     }
     state.life.prepare_folders()?;
-    state.life.stop_leftover(method)?;
+    state.life.claim()?;
+    let lock = state.life.stop_leftover(method)?;
     let port = state
         .fixed
         .port_file
@@ -405,19 +440,14 @@ fn start_local(
     let server = {
         // Under the lock, so a switch always finds a started server to stop.
         let mut rt = state.current(generation)?;
-        state.life.record_start(port);
-        let server = ServerProcess::start(launch.command, method, control, &state.life.log)
-            .inspect_err(|_| state.life.forget())?;
+        let server = state
+            .life
+            .start(launch.command, method, control, port, lock)?;
         rt.local = Some(Arc::clone(&server));
         server
     };
-    let (app, watched) = (handle.clone(), state.clone());
-    server.watch(move |server, how| {
-        let server = Arc::clone(server);
-        let to = app.clone();
-        let _ = app.run_on_main_thread(move || local_ended(&to, &watched, &server, &how));
-    });
-    state.life.record(&server, port);
+    server.watch(on_end);
+    state.life.record(&server);
 
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {
@@ -454,14 +484,13 @@ fn local_ended(handle: &AppHandle, state: &AppState, server: &Arc<ServerProcess>
         rt.resume = main_window(handle)
             .and_then(|win| win.url().ok())
             .filter(|url| !is_bundled_ui_url(url));
-        rt.local = None;
-        rt.local_port = None;
+        // What it started may still run; the next start waits for that.
+        rt.stop_local(&state.life);
         rt.active_origin = None;
         rt.generation = rt.generation.wrapping_add(1);
         rt.phase = Phase::Failed;
         rt.message = stopped_message(state.fixed.name);
     }
-    state.life.forget();
     show_launcher(handle, state);
 }
 
@@ -714,6 +743,17 @@ fn quit(handle: &AppHandle, state: &AppState) {
     }
 }
 
+/// The app was opened a second time. If this copy is on its way out, it starts
+/// again when it is done.
+fn opened_again(handle: &AppHandle) {
+    match handle.try_state::<AppState>() {
+        Some(state) if state.quitting.load(Ordering::SeqCst) => {
+            state.reopen.store(true, Ordering::SeqCst);
+        }
+        _ => focus_window(handle),
+    }
+}
+
 /// Hides the window and exits once the local server has stopped. False when
 /// there is nothing to wait for, or it has already begun: exiting may go on.
 fn begin_quit(handle: &AppHandle, state: &AppState) -> bool {
@@ -846,7 +886,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
     // First, so a second launch hands over to this one before it does anything.
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
-            focus_window(app)
+            opened_again(app)
         }))
         .plugin(commands);
     let app = (shell.extend)(builder)
@@ -873,20 +913,11 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                     launcher: launcher_url(),
                 }),
                 life: Arc::new(life),
-                runtime: Arc::new(Mutex::new(Runtime {
-                    servers,
-                    phase: Phase::Idle,
-                    message: String::new(),
-                    active_origin: None,
-                    local: None,
-                    local_port: None,
-                    generation: 0,
-                    showing_server: false,
-                    resume: None,
-                })),
+                runtime: Arc::new(Mutex::new(Runtime::new(servers))),
                 outside: Arc::default(),
                 focused: Arc::default(),
                 quitting: Arc::default(),
+                reopen: Arc::default(),
             };
             app.manage(state.clone());
             app.set_menu(build_menu(&handle, state.fixed.name)?)?;
@@ -917,9 +948,15 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
             // Quitting from the Dock or by AppleScript comes straight here,
             // and the app ends when this returns.
             RunEvent::Exit => {
+                state.quitting.store(true, Ordering::SeqCst);
                 state.runtime().stop_for_quit(&state.life);
                 state.wait_for_stops();
+                if state.reopen.load(Ordering::SeqCst) {
+                    handle.restart();
+                }
             }
+            #[cfg(target_os = "macos")]
+            RunEvent::Reopen { .. } => opened_again(handle),
             _ => {}
         }
     });
@@ -931,6 +968,97 @@ mod tests {
     use super::*;
     use crate::files::tests::soon;
     use std::net::TcpListener;
+
+    /// A server that runs `script`; the test itself answers on its port.
+    #[cfg(unix)]
+    struct Fake(&'static str);
+
+    #[cfg(unix)]
+    impl LocalServer for Fake {
+        fn launch(&self, ctx: &StartContext) -> Result<crate::Launch, String> {
+            let listener = TcpListener::bind(("127.0.0.1", ctx.port)).unwrap();
+            thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    let _ = stream.read(&mut [0u8; 512]);
+                    if stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", self.0]);
+            Ok(crate::Launch {
+                command,
+                open_path: "/".into(),
+            })
+        }
+
+        fn stop_method(&self) -> crate::StopMethod {
+            crate::StopMethod::Terminate(Duration::from_secs(5))
+        }
+    }
+
+    #[cfg(unix)]
+    fn state(dir: &crate::files::tests::TempDir, script: &'static str) -> AppState {
+        let (data, config) = (dir.0.join("data"), dir.0.join("config"));
+        let http = HttpPolicy::ThisComputer;
+        AppState {
+            fixed: Arc::new(Fixed {
+                name: "Test",
+                http,
+                links: OutsideLinks::Any,
+                port_file: PortFile::Plain("port"),
+                server: Box::new(Fake(script)),
+                resources: Resources::find(Ok(dir.0.clone()), None),
+                launcher: launcher_url(),
+            }),
+            runtime: Arc::new(Mutex::new(Runtime::new(SavedServers::load(
+                &config.join(FILE_NAME),
+                http,
+            )))),
+            life: Arc::new(Lifecycle::new(data, config, "app.log")),
+            outside: Arc::default(),
+            focused: Arc::default(),
+            quitting: Arc::default(),
+            reopen: Arc::default(),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_started_server_is_noted_for_the_next_run_and_a_second_copy_leaves_it_alone() {
+        let dir = crate::files::tests::TempDir::new();
+        let first = state(&dir, "exec sleep 600");
+        let opened = start_local(&first, 0, |_, _| {});
+        let note = std::fs::read_to_string(dir.0.join("config/local-server.json"));
+        let second = start_local(&state(&dir, "exec sleep 600"), 0, |_, _| {});
+        let server = first.runtime().local.clone().unwrap();
+        let alive = server.ended().is_none();
+        first.runtime().stop_for_quit(&first.life);
+        first.wait_for_stops();
+
+        assert_eq!(opened.unwrap().1, "/");
+        let note: serde_json::Value = serde_json::from_str(&note.unwrap()).unwrap();
+        assert!(note["pid"].as_u64().unwrap() > 1, "{note}");
+        assert_eq!(note["program"], "sh");
+        assert!(second.unwrap_err().contains("already open"));
+        assert!(alive, "the second copy stopped the first one's server");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_server_that_answered_and_ended_is_not_opened() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "exec sleep 600");
+        let opened = start_local(&state, 0, |_, _| {}).unwrap();
+        let mut rt = state.runtime();
+        assert!(rt.settle(&state, Ok(opened.clone())).is_some());
+        assert_eq!(rt.phase, Phase::Connected);
+        rt.local.as_ref().unwrap().stop();
+        assert!(rt.settle(&state, Ok(opened)).is_none());
+        assert_eq!(rt.phase, Phase::Failed);
+        assert!(rt.message.contains("stopped") && rt.local.is_none());
+    }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

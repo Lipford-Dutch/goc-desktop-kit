@@ -2,6 +2,7 @@
 //! gently, and finding one that a crashed app left behind.
 
 use crate::files::{create_private_dir, random_hex, system_program, write_private};
+use crate::lock::Lock;
 use crate::resources::Resources;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,11 +21,29 @@ const POLL: Duration = Duration::from_millis(100);
 const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
 /// Next to the saved servers: the server this app started, while it runs.
 const RECORD_FILE: &str = "local-server.json";
+/// In the data folder: held by the app that uses it, until it is gone.
+const APP_LOCK: &str = "app.lock";
+/// In the data folder: held by the server and what it started.
+const SERVER_LOCK: &str = "local-server.lock";
+/// How long an app that is on its way out has to let go of its lock.
+const APP_GRACE: Duration = Duration::from_secs(5);
+/// How long what a server started may take to end after it, once asked.
+const REST_GRACE: Duration = Duration::from_secs(5);
+/// Where a person ends a program that has no window.
+const TASKS: &str = if cfg!(target_os = "macos") {
+    "Activity Monitor"
+} else if cfg!(windows) {
+    "Task Manager"
+} else {
+    "the system monitor"
+};
 
 /// What an app says about the server it bundles.
 pub trait LocalServer: Send + Sync + 'static {
     /// The command that serves on `127.0.0.1` at `ctx.port`. The shell sets
     /// its input and output, its process group and, on Windows, no console.
+    /// The server also gets one more open file, which shows that it is alive;
+    /// see "The bundled server" in docs/SHELL.md.
     fn launch(&self, ctx: &StartContext) -> Result<Launch, String>;
 
     /// The path asked for to tell whether the server is ready.
@@ -284,9 +303,18 @@ pub(crate) struct ServerProcess {
     control: Control,
     child: Mutex<Child>,
     input: Mutex<Option<ChildStdin>>,
+    #[cfg(windows)]
+    job: Option<job::Job>,
+    end: Mutex<End>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct End {
     /// How it ended, as the system says it: "exit status: 1".
-    ended: Mutex<Option<String>>,
-    done: Condvar,
+    how: Option<String>,
+    /// What it started has ended too.
+    all: bool,
 }
 
 impl ServerProcess {
@@ -295,6 +323,7 @@ impl ServerProcess {
         method: StopMethod,
         control: Control,
         log: &Log,
+        lock: Lock,
     ) -> Result<Arc<Self>, String> {
         log.trim(LOG_MAX_BYTES);
         let (out, err) = log.outputs();
@@ -314,7 +343,7 @@ impl ServerProcess {
             use std::os::windows::process::CommandExt;
             command.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = command.spawn().map_err(|e| {
+        let mut child = lock.spawn(&mut command).map_err(|e| {
             format!(
                 "Could not start {}: {e}.",
                 Path::new(command.get_program()).display()
@@ -324,15 +353,17 @@ impl ServerProcess {
             pid: child.id(),
             method,
             control,
+            #[cfg(windows)]
+            job: job::Job::of(&child),
             input: Mutex::new(child.stdin.take()),
             child: Mutex::new(child),
-            ended: Mutex::new(None),
-            done: Condvar::new(),
+            end: Mutex::default(),
+            changed: Condvar::new(),
         }))
     }
 
     /// Waits for it on another thread; `on_end` runs there once it has ended,
-    /// whoever caused it.
+    /// whoever caused it. Then what it started is ended too.
     pub fn watch(self: &Arc<Self>, on_end: impl FnOnce(&Arc<Self>, String) + Send + 'static) {
         let this = Arc::clone(self);
         thread::spawn(move || {
@@ -344,23 +375,42 @@ impl ServerProcess {
                 }
                 thread::sleep(POLL);
             };
-            *this.ended.lock().unwrap() = Some(how.clone());
-            this.done.notify_all();
+            this.end.lock().unwrap().how = Some(how.clone());
+            this.changed.notify_all();
             on_end(&this, how);
+            this.end_rest();
+            this.end.lock().unwrap().all = true;
+            this.changed.notify_all();
         });
     }
 
+    #[cfg(unix)]
+    fn end_rest(&self) {
+        end_group(self.pid);
+    }
+
+    #[cfg(windows)]
+    fn end_rest(&self) {
+        if let Some(job) = &self.job {
+            job.end(REST_GRACE);
+        }
+    }
+
     pub fn ended(&self) -> Option<String> {
-        self.ended.lock().unwrap().clone()
+        self.end.lock().unwrap().how.clone()
+    }
+
+    fn wait_until(&self, timeout: Duration, done: impl Fn(&End) -> bool) -> bool {
+        let end = self.end.lock().unwrap();
+        let (end, _) = self
+            .changed
+            .wait_timeout_while(end, timeout, |end| !done(end))
+            .unwrap();
+        done(&end)
     }
 
     fn wait(&self, timeout: Duration) -> bool {
-        let ended = self.ended.lock().unwrap();
-        let (ended, _) = self
-            .done
-            .wait_timeout_while(ended, timeout, |e| e.is_none())
-            .unwrap();
-        ended.is_some()
+        self.wait_until(timeout, |end| end.how.is_some())
     }
 
     /// Runs `act` only while the process has not been waited for, so its pid
@@ -372,10 +422,20 @@ impl ServerProcess {
         }
     }
 
-    /// Asks it to stop and waits; kills it if it does not. Needs [`watch`].
+    /// Asks it to stop and waits; kills it if it does not. Returns when what
+    /// it started has ended too. Needs [`watch`].
     ///
     /// [`watch`]: Self::watch
     pub fn stop(&self) -> &'static str {
+        let how = self.stop_leader();
+        self.wait_until(REST_GRACE * 2, |end| end.all);
+        how
+    }
+
+    fn stop_leader(&self) -> &'static str {
+        if self.ended().is_some() {
+            return "it had ended";
+        }
         let (asked, killed) = match self.method {
             StopMethod::CloseInput(_) => {
                 drop(self.input.lock().unwrap().take());
@@ -445,6 +505,89 @@ fn kill_tree(pid: u32) {
     }
 }
 
+/// Ends what a server left in its group when it ended: asks, then kills. While
+/// one of them lives, no other process or group is given the group's number.
+#[cfg(unix)]
+fn end_group(pid: u32) {
+    let group = format!("-{pid}");
+    if !signal("0", &group) {
+        return;
+    }
+    signal("TERM", &group);
+    let deadline = Instant::now() + REST_GRACE;
+    while signal("0", &group) {
+        if Instant::now() >= deadline {
+            signal("KILL", &group);
+            return;
+        }
+        thread::sleep(POLL);
+    }
+}
+
+/// Windows has no groups, and no way to ask. A job holds a process and all it
+/// starts, but only this app's own handle leads to it, so a later run cannot
+/// find it again.
+#[cfg(windows)]
+mod job {
+    use super::POLL;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::process::Child;
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation,
+        QueryInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
+    };
+
+    pub struct Job(OwnedHandle);
+
+    impl Job {
+        pub fn of(child: &Child) -> Option<Self> {
+            // SAFETY: a null name and null rights are allowed, and the handle
+            // is this function's own.
+            let job = unsafe {
+                let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if handle.is_null() {
+                    return None;
+                }
+                Self(OwnedHandle::from_raw_handle(handle))
+            };
+            // SAFETY: both handles are open.
+            let held =
+                unsafe { AssignProcessToJobObject(job.0.as_raw_handle(), child.as_raw_handle()) };
+            (held != 0).then_some(job)
+        }
+
+        fn is_empty(&self) -> bool {
+            let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+            // SAFETY: `info` is what this question is answered in, and as long
+            // as it says.
+            let known = unsafe {
+                QueryInformationJobObject(
+                    self.0.as_raw_handle(),
+                    JobObjectBasicAccountingInformation,
+                    (&raw mut info).cast(),
+                    size_of_val(&info) as u32,
+                    std::ptr::null_mut(),
+                )
+            };
+            known != 0 && info.ActiveProcesses == 0
+        }
+
+        /// Gives what is left the time to end by itself, then ends it.
+        pub fn end(&self, grace: Duration) {
+            let deadline = Instant::now() + grace;
+            while !self.is_empty() {
+                if Instant::now() >= deadline {
+                    // SAFETY: the handle is open.
+                    unsafe { TerminateJobObject(self.0.as_raw_handle(), 1) };
+                    return;
+                }
+                std::thread::sleep(POLL);
+            }
+        }
+    }
+}
+
 /// What tells this process from every other that has had or will have its pid:
 /// when it started, for one that leads its own group, as every server started
 /// here does. Not which program it runs: a start script that ends in `exec`
@@ -501,6 +644,8 @@ struct Record {
     pid: u32,
     port: u16,
     data_dir: PathBuf,
+    /// The file name of what was started, for a person to look for.
+    program: String,
     identity: String,
     /// With [`StopMethod::Request`] only.
     control: Option<Control>,
@@ -511,6 +656,8 @@ pub(crate) struct Lifecycle {
     pub data_dir: PathBuf,
     pub config_dir: PathBuf,
     pub log: Log,
+    /// Kept from the first local start until the app is gone.
+    app_lock: Mutex<Option<Lock>>,
     stopping: Mutex<usize>,
     idle: Condvar,
 }
@@ -521,6 +668,7 @@ impl Lifecycle {
             log: Log::new(data_dir.join(log_file)),
             data_dir,
             config_dir,
+            app_lock: Mutex::default(),
             stopping: Mutex::new(0),
             idle: Condvar::new(),
         }
@@ -539,17 +687,40 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Notes that a server is about to be started on `port`. If the app dies
-    /// before [`record`](Self::record), the next launch cannot tell which
-    /// process it was, but it can tell that there may be one.
-    pub fn record_start(&self, port: u16) {
+    /// Takes the data folder for this copy of the app. A second launch normally
+    /// never gets here, but what hands it over to the first can be missing.
+    pub fn claim(&self) -> Result<(), String> {
+        let mut held = self.app_lock.lock().unwrap();
+        if held.is_none() {
+            let lock = Lock::take(&self.data_dir.join(APP_LOCK), APP_GRACE)?;
+            *held = Some(lock.ok_or(
+                "This app is already open, and only one copy can use the local workspace. Use the other window, or quit it and press Retry.",
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Starts the server, which gets `lock`. It is noted before, so that a
+    /// later launch can name it, and [`record`](Self::record) completes that.
+    pub fn start(
+        &self,
+        command: Command,
+        method: StopMethod,
+        control: Control,
+        port: u16,
+        lock: Lock,
+    ) -> Result<Arc<ServerProcess>, String> {
+        let program = Path::new(command.get_program()).file_name();
         self.save_record(&Record {
             pid: 0,
             port,
             data_dir: self.data_dir.clone(),
+            program: program.unwrap_or_default().to_string_lossy().into_owned(),
             identity: String::new(),
             control: None,
         });
+        ServerProcess::start(command, method, control, &self.log, lock)
+            .inspect_err(|_| self.forget())
     }
 
     fn save_record(&self, record: &Record) {
@@ -558,50 +729,72 @@ impl Lifecycle {
         }
     }
 
-    /// Notes the server that is running, so that the next launch can end it if
-    /// this one does not get to.
-    pub fn record(&self, server: &ServerProcess, port: u16) {
+    fn read_record(&self) -> Option<Record> {
+        let raw = fs::read(self.record_path()).ok()?;
+        serde_json::from_slice(&raw)
+            .ok()
+            .filter(|r: &Record| r.data_dir == self.data_dir)
+    }
+
+    /// Completes the note of a start, so that the next launch can end the
+    /// server if this one does not get to.
+    pub fn record(&self, server: &ServerProcess) {
         let Some(identity) = identity(server.pid) else {
             return;
         };
-        self.save_record(&Record {
-            pid: server.pid,
-            port,
-            data_dir: self.data_dir.clone(),
-            identity,
-            control: matches!(server.method, StopMethod::Request { .. })
-                .then(|| server.control.clone()),
-        });
+        // Gone if the server was stopped in the meantime.
+        if let Some(note) = self.read_record() {
+            self.save_record(&Record {
+                pid: server.pid,
+                identity,
+                control: matches!(server.method, StopMethod::Request { .. })
+                    .then(|| server.control.clone()),
+                ..note
+            });
+        }
     }
 
-    pub fn forget(&self) {
+    fn forget(&self) {
         let _ = fs::remove_file(self.record_path());
     }
 
-    /// Ends a server that an earlier run of the app left on this data folder.
-    /// Only a process that is shown to be that server is ever touched. An error
-    /// is one there may be, that cannot be shown to be it: starting another
-    /// would put two on the same data.
-    pub fn stop_leftover(&self, method: StopMethod) -> Result<(), String> {
-        let record = fs::read(self.record_path())
-            .ok()
-            .and_then(|raw| serde_json::from_slice::<Record>(&raw).ok())
-            .filter(|r| r.data_dir == self.data_dir);
-        if let Some(Record { pid: 0, port, .. }) = record {
-            if answers(port) {
-                return Err(format!(
-                    "The app closed while its local server was starting, and that server may still be running on port {port}. Restart the computer, then open the app again."
-                ));
-            }
+    /// Ends a server that an earlier run of the app left on this data folder,
+    /// and gives the lock for the next one. Only a process that is shown to be
+    /// that server is ever touched. An error is one that still runs and cannot
+    /// be shown to be it: starting another would put two on the same data.
+    pub fn stop_leftover(&self, method: StopMethod) -> Result<Lock, String> {
+        let record = self.read_record();
+        if let Some(record) = &record {
+            self.stop_recorded(record, method);
         }
-        self.forget();
-        // 0 and 1 mean a process group and init to `kill`.
-        let Some(record) = record.filter(|r| r.pid > 1 && i32::try_from(r.pid).is_ok()) else {
-            return Ok(());
+        // Its input closed when the app that had it went.
+        let wait = match method {
+            StopMethod::CloseInput(timeout) => timeout,
+            StopMethod::Terminate(_) | StopMethod::Request { .. } => Duration::ZERO,
         };
+        if let Some(lock) = Lock::take(&self.data_dir.join(SERVER_LOCK), wait)? {
+            self.forget();
+            return Ok(lock);
+        }
+        self.log
+            .line("not starting: a server from an earlier run still has its lock");
+        let (port, program) = match record {
+            Some(r) => (format!(" on port {}", r.port), r.program),
+            None => (String::new(), "the server".into()),
+        };
+        Err(format!(
+            "The local server from an earlier run is still running{port}. Wait a few seconds and press Retry. If this stays, quit {program} in {TASKS}, or restart the computer."
+        ))
+    }
+
+    fn stop_recorded(&self, record: &Record, method: StopMethod) {
+        // 0 and 1 mean a process group and init to `kill`.
+        if record.pid <= 1 || i32::try_from(record.pid).is_err() {
+            return;
+        }
         let still_it = || identity(record.pid).as_deref() == Some(record.identity.as_str());
         if !still_it() {
-            return Ok(());
+            return;
         }
         self.log.line(&format!(
             "an earlier run left its server running (pid {}); stopping it",
@@ -609,6 +802,7 @@ impl Lifecycle {
         ));
         let asked = match (method, &record.control) {
             (StopMethod::Request { path, .. }, Some(control)) => control.ask(path),
+            (StopMethod::CloseInput(_), _) => true,
             _ => signal("TERM", &record.pid.to_string()),
         };
         if asked {
@@ -620,7 +814,8 @@ impl Lifecycle {
         if still_it() {
             kill_tree(record.pid);
         }
-        Ok(())
+        #[cfg(unix)]
+        end_group(record.pid);
     }
 
     /// Stops `server` on another thread, so the window never waits for it.
@@ -629,9 +824,9 @@ impl Lifecycle {
         *self.stopping.lock().unwrap() += 1;
         let this = Arc::clone(self);
         thread::spawn(move || {
-            this.log.line("stopping the local server");
             let how = server.stop();
-            this.log.line(&format!("stopped the local server: {how}"));
+            this.log
+                .line(&format!("the local server is stopped: {how}"));
             this.forget();
             *this.stopping.lock().unwrap() -= 1;
             this.idle.notify_all();
@@ -749,6 +944,62 @@ mod tests {
         assert_eq!(read("app.log"), "[desktop] second\n");
     }
 
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::os::windows::process::CommandExt;
+
+        const LONG: Duration = Duration::from_secs(60);
+        const METHOD: StopMethod = StopMethod::Terminate(Duration::ZERO);
+
+        fn begin(life: &Lifecycle, command: Command) -> Arc<ServerProcess> {
+            life.prepare_folders().unwrap();
+            let lock = life.stop_leftover(METHOD).unwrap();
+            let control = Control::new(0).unwrap();
+            let server = life.start(command, METHOD, control, 9, lock).unwrap();
+            server.watch(|_, _| {});
+            server
+        }
+
+        fn ping() -> Command {
+            let mut command = Command::new("ping");
+            command.args(["-n", "300", "127.0.0.1"]);
+            command
+        }
+
+        fn lifecycle(dir: &TempDir) -> Lifecycle {
+            Lifecycle::new(dir.0.join("data"), dir.0.join("config"), "app.log")
+        }
+
+        #[test]
+        fn what_a_server_started_keeps_its_lock_and_ends_after_it() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let mut command = Command::new("cmd");
+            command.raw_arg("/d /c start /b ping -n 300 127.0.0.1");
+            let server = begin(&life, command);
+            assert!(server.wait(LONG));
+            let held = life.stop_leftover(METHOD).is_err();
+            server.stop();
+            assert!(held, "what it started does not have the lock");
+            assert!(life.stop_leftover(METHOD).is_ok());
+        }
+
+        #[test]
+        fn a_leftover_is_ended_only_if_it_was_recorded() {
+            let dir = TempDir::new();
+            let server = begin(&lifecycle(&dir), ping());
+            let refused = lifecycle(&dir).stop_leftover(METHOD).err();
+            let alive = server.ended().is_none();
+            lifecycle(&dir).record(&server);
+            let stopped = lifecycle(&dir).stop_leftover(METHOD).is_ok();
+            let ended = server.wait(LONG);
+            server.stop();
+            assert!(refused.unwrap().contains("quit ping in Task Manager"));
+            assert!(alive && stopped && ended);
+        }
+    }
+
     #[cfg(unix)]
     mod processes {
         use super::*;
@@ -763,23 +1014,61 @@ mod tests {
             Control::new(0).unwrap()
         }
 
-        fn start(dir: &TempDir, script: &str, method: StopMethod) -> Arc<ServerProcess> {
-            let log = Log::new(dir.0.join("app.log"));
-            let server = ServerProcess::start(shell(script), method, control(), &log).unwrap();
+        /// A server that does not outlive its test, whatever that finds.
+        struct Running(Arc<ServerProcess>);
+
+        impl std::ops::Deref for Running {
+            type Target = Arc<ServerProcess>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+
+        impl Drop for Running {
+            fn drop(&mut self) {
+                kill_tree(self.0.pid);
+            }
+        }
+
+        fn lifecycle(dir: &TempDir) -> Arc<Lifecycle> {
+            let life = Lifecycle::new(dir.0.join("data"), dir.0.join("config"), "app.log");
+            life.prepare_folders().unwrap();
+            Arc::new(life)
+        }
+
+        fn begin(
+            life: &Lifecycle,
+            command: Command,
+            method: StopMethod,
+            control: Control,
+        ) -> Running {
+            let lock = life.stop_leftover(method).unwrap();
+            let server = life.start(command, method, control, 9, lock).unwrap();
             server.watch(|_, _| {});
-            server
+            Running(server)
+        }
+
+        fn start(dir: &TempDir, script: &str, method: StopMethod) -> Running {
+            begin(&lifecycle(dir), shell(script), method, control())
+        }
+
+        fn log(dir: &TempDir) -> String {
+            fs::read_to_string(dir.0.join("data/app.log")).unwrap_or_default()
+        }
+
+        /// The process a script said it started, as "child 123".
+        fn child(dir: &TempDir) -> String {
+            wait_for(dir, "up");
+            let log = log(dir);
+            log.lines()
+                .find_map(|l| l.strip_prefix("child "))
+                .unwrap()
+                .into()
         }
 
         /// Waits until the script has said so in the log.
         fn wait_for(dir: &TempDir, text: &str) {
-            let deadline = Instant::now() + Duration::from_secs(10);
-            while !fs::read_to_string(dir.0.join("app.log"))
-                .unwrap_or_default()
-                .contains(text)
-            {
-                assert!(Instant::now() < deadline, "no {text:?} in the log");
-                thread::sleep(Duration::from_millis(10));
-            }
+            soon(text, || log(dir).contains(text));
         }
 
         const LONG: Duration = Duration::from_secs(20);
@@ -841,15 +1130,13 @@ mod tests {
             // It answers, or it goes without answering: it has heard either way.
             for reply in ["HTTP/1.1 200 OK\r\n\r\n", ""] {
                 let dir = TempDir::new();
-                let log = Log::new(dir.0.join("app.log"));
                 let flag = dir.0.join("stop");
                 let made = flag.clone();
                 let (control, answer) = control_server(reply, move || fs::write(made, "").unwrap());
                 let token = control.token.clone();
                 assert_eq!(token.len(), 48);
                 let script = format!("until [ -e '{}' ]; do sleep 0.05; done", flag.display());
-                let server = ServerProcess::start(shell(&script), method, control, &log).unwrap();
-                server.watch(|_, _| {});
+                let server = begin(&lifecycle(&dir), shell(&script), method, control);
                 assert_eq!(server.stop(), "it stopped");
                 assert_eq!(
                     answer.join().unwrap(),
@@ -867,10 +1154,7 @@ mod tests {
             let (refuses, _answer) = control_server("HTTP/1.1 403 No\r\n\r\n", || {});
             for control in [refuses, control()] {
                 let dir = TempDir::new();
-                let log = Log::new(dir.0.join("app.log"));
-                let server =
-                    ServerProcess::start(shell("sleep 600"), method, control, &log).unwrap();
-                server.watch(|_, _| {});
+                let server = begin(&lifecycle(&dir), shell("sleep 600"), method, control);
                 let begun = Instant::now();
                 assert_eq!(
                     server.stop(),
@@ -891,9 +1175,8 @@ mod tests {
             let life = lifecycle(&dir);
             let (control, answer) = control_server("HTTP/1.1 200 OK\r\n\r\n", || {});
             let token = control.token.clone();
-            let server = ServerProcess::start(sleep(), method, control, &life.log).unwrap();
-            server.watch(|_, _| {});
-            life.record(&server, 9);
+            let server = begin(&life, sleep(), method, control);
+            life.record(&server);
             life.stop_leftover(method).unwrap();
             assert!(answer.join().unwrap().contains(&token));
             // It did not stop, so it was killed.
@@ -911,41 +1194,58 @@ mod tests {
             );
             wait_for(&dir, "up");
             assert_eq!(server.stop(), "it did not stop in time, so it was killed");
-            let log = fs::read_to_string(dir.0.join("app.log")).unwrap();
-            let child: u32 = log
-                .lines()
-                .find_map(|l| l.strip_prefix("child "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while signal("0", &child.to_string()) {
-                assert!(Instant::now() < deadline, "its child is still running");
-                thread::sleep(Duration::from_millis(20));
-            }
+            assert!(!signal("0", &child(&dir)), "its child is still running");
+        }
+
+        #[test]
+        fn what_a_server_started_ends_with_it_however_it_ends() {
+            let method = StopMethod::Terminate(LONG);
+            let start_child = "sleep 600 & echo child $!; echo up;";
+            let until_asked = "trap 'exit 0' TERM; while :; do sleep 0.05; done";
+            let script = format!("{start_child} {until_asked}");
+
+            // The app stops it.
+            let dir = TempDir::new();
+            let server = start(&dir, &script, method);
+            let left = child(&dir);
+            assert_eq!(server.stop(), "it stopped");
+            assert!(!signal("0", &left));
+
+            // The next run does.
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let server = begin(&life, shell(&script), method, control());
+            life.record(&server);
+            let left = child(&dir);
+            life.stop_leftover(method).unwrap();
+            assert!(!signal("0", &left));
+
+            // It ends by itself, and its child will not go when asked.
+            let dir = TempDir::new();
+            let stubborn = "(trap '' TERM; echo up; while :; do sleep 0.05; done) & echo child $!";
+            let life = lifecycle(&dir);
+            let script = format!("{stubborn}; sleep 0.3; exit 3");
+            let server = begin(&life, shell(&script), method, control());
+            let left = child(&dir);
+            assert!(server.wait(LONG));
+            life.stop_in_background(server.clone());
+            assert!(life.wait_idle(LONG));
+            assert!(!signal("0", &left));
         }
 
         #[test]
         fn a_server_that_ends_by_itself_is_noticed() {
             let dir = TempDir::new();
-            let log = Log::new(dir.0.join("app.log"));
-            let server = ServerProcess::start(
-                shell("exit 3"),
-                StopMethod::Terminate(LONG),
-                control(),
-                &log,
-            )
-            .unwrap();
+            let life = lifecycle(&dir);
+            let method = StopMethod::Terminate(LONG);
+            let lock = life.stop_leftover(method).unwrap();
+            let server = life
+                .start(shell("exit 3"), method, control(), 9, lock)
+                .unwrap();
             let (tell, told) = std::sync::mpsc::channel();
             server.watch(move |_, how| tell.send(how).unwrap());
             assert_eq!(told.recv_timeout(LONG).unwrap(), "exit status: 3");
-            assert_eq!(server.stop(), "it stopped");
-        }
-
-        fn lifecycle(dir: &TempDir) -> Arc<Lifecycle> {
-            let life = Lifecycle::new(dir.0.join("data"), dir.0.join("config"), "app.log");
-            life.prepare_folders().unwrap();
-            Arc::new(life)
+            assert_eq!(server.stop(), "it had ended");
         }
 
         fn sleep() -> Command {
@@ -954,19 +1254,15 @@ mod tests {
             command
         }
 
-        fn sleeping(life: &Lifecycle) -> Arc<ServerProcess> {
-            let server =
-                ServerProcess::start(sleep(), StopMethod::Terminate(LONG), control(), &life.log)
-                    .unwrap();
-            server.watch(|_, _| {});
-            server
+        fn sleeping(life: &Lifecycle) -> Running {
+            begin(life, sleep(), StopMethod::Terminate(LONG), control())
         }
 
         #[test]
         fn a_server_left_by_a_crash_is_stopped_at_the_next_start() {
             let dir = TempDir::new();
             let server = sleeping(&lifecycle(&dir));
-            lifecycle(&dir).record(&server, 9);
+            lifecycle(&dir).record(&server);
             lifecycle(&dir)
                 .stop_leftover(StopMethod::Terminate(LONG))
                 .unwrap();
@@ -979,12 +1275,10 @@ mod tests {
             let dir = TempDir::new();
             let life = lifecycle(&dir);
             let script = "echo script; sleep 0.3; echo server; exec sleep 600";
-            let log = Log::new(dir.0.join("app.log"));
             let method = StopMethod::Terminate(LONG);
-            let server = ServerProcess::start(shell(script), method, control(), &log).unwrap();
-            server.watch(|_, _| {});
+            let server = begin(&life, shell(script), method, control());
             // The app dies while the script is still running.
-            life.record(&server, 9);
+            life.record(&server);
             wait_for(&dir, "server");
             thread::sleep(Duration::from_millis(200));
             life.stop_leftover(method).unwrap();
@@ -994,28 +1288,98 @@ mod tests {
         #[test]
         fn a_start_the_app_did_not_live_to_record_is_not_doubled() {
             let dir = TempDir::new();
+            let method = StopMethod::Terminate(LONG);
+            // It never listens, as one that is still getting ready.
+            let server = sleeping(&lifecycle(&dir));
+            for _ in 0..2 {
+                let why = lifecycle(&dir).stop_leftover(method).err().unwrap();
+                assert!(
+                    why.contains("on port 9.") && why.contains("quit sleep in"),
+                    "{why}"
+                );
+            }
+            assert!(server.ended().is_none());
+
+            // Without the note either.
+            fs::remove_file(dir.0.join("config").join(RECORD_FILE)).unwrap();
+            let why = lifecycle(&dir).stop_leftover(method).err().unwrap();
+            assert!(why.contains("still running. Wait"), "{why}");
+
+            // Once it is gone, the start goes on.
+            server.stop();
+            assert!(lifecycle(&dir).stop_leftover(method).is_ok());
+        }
+
+        #[test]
+        fn another_program_on_the_port_does_not_stop_a_start() {
+            let dir = TempDir::new();
             let life = lifecycle(&dir);
             let method = StopMethod::Terminate(LONG);
-            let server = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = server.local_addr().unwrap().port();
-            life.record_start(port);
-            for _ in 0..2 {
-                let why = lifecycle(&dir).stop_leftover(method).unwrap_err();
-                assert!(why.contains(&port.to_string()), "{why}");
+            let other = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = other.local_addr().unwrap().port();
+            let lock = life.stop_leftover(method).unwrap();
+            let server = life.start(sleep(), method, control(), port, lock).unwrap();
+            server.watch(|_, _| {});
+            server.stop();
+            assert!(answers(port));
+            assert!(life.stop_leftover(method).is_ok());
+        }
+
+        #[test]
+        fn a_start_that_fails_leaves_no_note() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let method = StopMethod::Terminate(LONG);
+            let lock = life.stop_leftover(method).unwrap();
+            let command = Command::new(dir.0.join("not there"));
+            assert!(life.start(command, method, control(), 9, lock).is_err());
+            assert!(!life.record_path().exists());
+            assert!(life.stop_leftover(method).is_ok());
+        }
+
+        #[test]
+        fn a_leftover_whose_input_closed_gets_its_time() {
+            for recorded in [true, false] {
+                let dir = TempDir::new();
+                let life = lifecycle(&dir);
+                let method = StopMethod::CloseInput(LONG);
+                let script = "cat; sleep 1.5; echo saved";
+                let server = begin(&life, shell(script), method, control());
+                if recorded {
+                    life.record(&server);
+                }
+                // The app dies.
+                drop(server.input.lock().unwrap().take());
+                life.stop_leftover(method).unwrap();
+                assert!(log(&dir).contains("saved"), "it was ended too early");
             }
-            // With nothing there any more, the next start goes on.
-            drop(server);
-            soon("the start goes on", || life.stop_leftover(method).is_ok());
-            assert!(!dir.0.join("config").join(RECORD_FILE).exists());
+        }
+
+        #[test]
+        fn a_second_copy_of_the_app_does_not_get_the_data_folder() {
+            let dir = TempDir::new();
+            let first = lifecycle(&dir);
+            first.claim().unwrap();
+            first.claim().unwrap();
+            let why = lifecycle(&dir).claim().unwrap_err();
+            assert!(why.contains("already open"), "{why}");
+            drop(first);
+            lifecycle(&dir).claim().unwrap();
         }
 
         #[test]
         fn a_process_is_known_by_its_start_and_only_if_it_leads_its_group() {
-            let same_group = Command::new("/bin/sleep").arg("600").spawn();
-            let mut same_group = same_group.unwrap();
-            assert_eq!(identity(same_group.id()), None);
+            // No output of the test's, which it would hold open.
+            let mut same_group = sleep()
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let found = identity(same_group.id());
             same_group.kill().unwrap();
             same_group.wait().unwrap();
+            assert_eq!(found, None);
             assert_eq!(identity(same_group.id()), None);
 
             let dir = TempDir::new();
@@ -1023,7 +1387,7 @@ mod tests {
             let first = sleeping(&life);
             // macOS says when to the second.
             thread::sleep(Duration::from_millis(1100));
-            let second = sleeping(&life);
+            let second = sleeping(&lifecycle(&TempDir::new()));
             assert!(identity(first.pid).is_some());
             assert_eq!(identity(first.pid), identity(first.pid));
             assert_ne!(identity(first.pid), identity(second.pid));
@@ -1036,7 +1400,7 @@ mod tests {
             let dir = TempDir::new();
             let life = lifecycle(&dir);
             let server = sleeping(&life);
-            life.record(&server, 9);
+            life.record(&server);
             let path = dir.0.join("config").join(RECORD_FILE);
             let good: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1050,13 +1414,14 @@ mod tests {
                 let mut record = good.clone();
                 record[field] = value;
                 fs::write(&path, record.to_string()).unwrap();
-                life.stop_leftover(StopMethod::Terminate(Duration::ZERO))
-                    .unwrap();
-                assert!(!path.exists());
+                assert!(life
+                    .stop_leftover(StopMethod::Terminate(Duration::ZERO))
+                    .is_err());
             }
             fs::write(&path, "not json").unwrap();
-            life.stop_leftover(StopMethod::Terminate(Duration::ZERO))
-                .unwrap();
+            assert!(life
+                .stop_leftover(StopMethod::Terminate(Duration::ZERO))
+                .is_err());
             thread::sleep(POLL * 3);
             assert!(server.ended().is_none());
             server.stop();
@@ -1068,7 +1433,7 @@ mod tests {
             let life = lifecycle(&dir);
             assert!(life.wait_idle(Duration::ZERO));
             let server = sleeping(&life);
-            life.record(&server, 9);
+            life.record(&server);
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
             assert!(server.ended().is_some());

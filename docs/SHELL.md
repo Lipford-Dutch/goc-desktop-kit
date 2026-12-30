@@ -48,15 +48,24 @@ Plugins and commands only one app has go in through `Shell::extend`.
   happens only while the window is in front, at most once in 2 seconds and 5
   times a minute. Downloads come only from the server in use.
 - **The bundled server** gets the port it had last time, is asked to stop when
-  the app quits or moves to a remote server, and is killed if it does not. One
-  left by a crash is stopped at the next start, if it is shown to be the same
-  process. If it stops by itself the window says so, and Retry goes back to the
-  page that was open. There is a moment after the server is started and before
-  it is noted down, up to a second or so on Windows. If the app dies in it, the
-  next start cannot show which process that server is. If something still
-  answers on its port, the app starts no second server on the same data: it says
-  that the first may still be running, and to restart the computer.
-- **One copy** runs at a time; a second launch shows the first one's window.
+  the app quits or moves to a remote server, and is killed if it does not. If it
+  stops by itself the window says so, and Retry goes back to the page that was
+  open. What the server started and left running is ended after it, however it
+  ended: asked with SIGTERM, then killed after 5 seconds. Windows cannot ask, so
+  there it gets the 5 seconds to end by itself.
+- **One server on the data.** The server is started with one more open file,
+  `local-server.lock` in the data folder, that is locked for as long as the
+  server or anything it started has it open. While it is, no other is started. A
+  server a crash left is stopped at the next start if it is shown to be the same
+  process, by when it started. If the app died in the moment before it could
+  note that down, or if only something the server started is left, the window
+  says what still runs and on which port, and nothing is touched. The server
+  must not close files it does not know. A program it starts that is meant to
+  outlive it, such as a browser, should not get them, and on macOS and Linux
+  needs a session of its own.
+- **One copy** runs at a time; a second launch shows the first one's window. If
+  the first is quitting, it starts again when it is done. Should two run after
+  all, `app.lock` in the data folder lets only one use the local workspace.
 - **Files.** `server-profiles.json` keeps its format and any field the shell
   does not know. It is saved in one step before a change takes effect. A
   damaged file is copied to `server-profiles.json.bad`; one that cannot be read

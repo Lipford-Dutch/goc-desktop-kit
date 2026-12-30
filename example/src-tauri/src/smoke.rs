@@ -1,6 +1,7 @@
 //! `goc-example-desktop --smoke` drives the running app through its own window
 //! and exits 0 if the shell behaves. `--smoke-refused` does the same with the
-//! list of servers `smoke.sh` writes. CI runs it on macOS, Windows and Linux:
+//! list of servers `smoke.sh` writes, and `--smoke-relaunch` opens the app again
+//! while it is quitting. CI runs it on macOS, Windows and Linux:
 //! it is what shows that the page, the commands and the rules in the crate
 //! work inside a real app.
 
@@ -18,6 +19,7 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
             let run = match std::env::args().nth(1).as_deref() {
                 Some("--smoke") => run,
                 Some("--smoke-refused") => run_refused,
+                Some("--smoke-relaunch") => run_relaunch,
                 _ => return,
             };
             if matches!(event, RunEvent::Ready) {
@@ -208,5 +210,26 @@ fn run_refused(d: &Driver) -> Result<(), String> {
     d.js("document.querySelector('.profile button').click(); 0");
     d.holds("choosing the local workspace opens it", ON_SERVER)?;
     println!("smoke: passed");
+    Ok(())
+}
+
+/// The first run quits, slowly, and is opened again meanwhile. The second is
+/// the one that must follow from that, and says that it came.
+fn run_relaunch(d: &Driver) -> Result<(), String> {
+    d.holds("the bundled server is shown", ON_SERVER)?;
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let slow = data.join("slow");
+    if slow.exists() {
+        std::fs::remove_file(slow).map_err(|e| e.to_string())?;
+        return std::fs::write(data.join("relaunched"), "").map_err(|e| e.to_string());
+    }
+    std::fs::write(slow, "").map_err(|e| e.to_string())?;
+    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(1));
+        let _ = std::process::Command::new(app)
+            .arg("--smoke-relaunch")
+            .spawn();
+    });
     Ok(())
 }

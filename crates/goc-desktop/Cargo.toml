@@ -22,5 +22,15 @@ tauri-plugin-single-instance = "2"
 url = "2"
 
 # SIGTERM, SIGINT and SIGHUP quit the way the Quit menu does.
+# libc leaves a server its lock.
 [target.'cfg(unix)'.dependencies]
+libc = "0.2"
 signal-hook = "0.3"
+
+# The same lock, and stopping all that a server started. Tauri has it already.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+] }

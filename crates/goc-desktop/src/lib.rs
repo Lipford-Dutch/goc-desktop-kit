@@ -13,6 +13,7 @@
 mod app;
 mod files;
 mod launcher;
+mod lock;
 mod navigation;
 mod origin;
 mod resources;
@@ -66,4 +67,36 @@ impl Shell {
 /// `tauri::generate_context!()`.
 pub fn run(context: tauri::Context<tauri::Wry>, shell: Shell) -> tauri::Result<()> {
     app::run(context, shell)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nothing;
+
+    impl LocalServer for Nothing {
+        fn launch(&self, _: &StartContext) -> Result<Launch, String> {
+            Err("nothing to start".into())
+        }
+
+        fn stop_method(&self) -> StopMethod {
+            StopMethod::Terminate(std::time::Duration::ZERO)
+        }
+    }
+
+    #[test]
+    fn an_app_that_says_nothing_gets_plain_http_on_this_computer_only_and_links_that_open() {
+        let look = Look {
+            name: "Test",
+            logo_svg: "",
+            theme_css: "",
+            intro: "",
+            example_url: "",
+            example_name: "",
+        };
+        let shell = Shell::new(look, Nothing, PortFile::Plain("port"), "app.log");
+        assert_eq!(shell.http, HttpPolicy::ThisComputer);
+        assert_eq!(shell.links, OutsideLinks::Any);
+    }
 }
