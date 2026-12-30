@@ -144,6 +144,9 @@ fn run(d: &Driver) -> Result<&'static str, String> {
     d.job_is("a job is running", "running")?;
 
     run_menu(d)?;
+    if cfg!(target_os = "linux") {
+        download(d)?;
+    }
 
     // The launcher: the crate's page, with this app's name and colours.
     d.js("location.href = navigator.userAgent.includes('Windows') ? 'http://tauri.localhost/index.html?view=switcher' : 'tauri://localhost/index.html?view=switcher'; 0");
@@ -500,7 +503,8 @@ fn screenshot() {
     let Some(file) = std::env::var_os("GOC_EXAMPLE_SCREENSHOT") else {
         return;
     };
-    thread::sleep(Duration::from_secs(1));
+    // The first view of a run is drawn seconds late on a virtual screen.
+    thread::sleep(Duration::from_secs(5));
     let mut command = if cfg!(target_os = "macos") {
         let mut command = std::process::Command::new("screencapture");
         command.arg("-x").arg(file);
@@ -526,6 +530,25 @@ fn send(d: &Driver, what: &str, sent: &str, why: &str) -> Result<(), String> {
            .then(r => {{ window.__sent = r.done ? 'accepted' : r.text; }}, e => {{ window.__sent = String(e); }}); 0"
     ));
     d.holds(what, &format!("(window.__sent || '').includes('{why}')"))
+}
+
+/// Where a system has no setting for downloads, as CI's has not.
+fn download(d: &Driver) -> Result<(), String> {
+    let home = d.app.path().home_dir().map_err(|e| e.to_string())?;
+    let dir = d.app.path().download_dir();
+    let file = dir
+        .unwrap_or(home.join("Downloads"))
+        .join("goc-example-smoke.html");
+    d.js("location.href = '/goc-example-smoke.html'; 0");
+    let deadline = Instant::now() + WAIT;
+    while std::fs::read_to_string(&file).ok().as_deref() != Some("a file") {
+        if Instant::now() > deadline {
+            return Err(format!("the download is not at {}", file.display()));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!("smoke: a download goes to the Downloads folder");
+    std::fs::remove_file(&file).map_err(|e| e.to_string())
 }
 
 fn run_refused(d: &Driver) -> Result<&'static str, String> {
