@@ -182,11 +182,12 @@ what it leaves behind through its process group.
   window, with the file's name and what to check, and in the log, without the
   name. One box is open at a time, and three may come in any minute; past that a
   failure is not reported. Those that wait are dropped when the window moves to
-  another server. A page cannot open or read these boxes. The shell does nothing to
-  what arrived: the web view removes it or leaves it, and the box says if a part
-  may be there, under the file's full name. A look at the folder that takes more
-  than two seconds is not waited for. When the app quits, nobody is told. On Linux WebKit takes a
-  file that was cut short on the way for a whole one, so nothing is said.
+  another server. A page cannot open or read these boxes. The shell does nothing
+  to what arrived: the web view removes it or leaves it, and the box says if a
+  part may be there, under the file's full name. A look at the folder that takes
+  more than two seconds is not waited for. When the app quits, nobody is told.
+  On Linux WebKit takes a file that was cut short on the way for a whole one, so
+  nothing is said.
 - **What a page asks.** `confirm` and `alert` of the server's pages work on every
   system. On Windows and Linux the web view draws them. On macOS it leaves them
   to the app and answers "no" if the app does nothing, so there the shell shows
