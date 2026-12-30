@@ -854,7 +854,9 @@ impl Runtime {
     fn begin_form(&mut self, item: usize, page: Option<Url>) {
         let behind = match self.form.take() {
             Some(form) => form.behind,
-            None => page.filter(|url| self.showing_server && !is_bundled_ui_url(url)),
+            // The page itself, not `showing_server`: the launcher can still ask
+            // how things are after the window was sent to the server.
+            None => page.filter(|url| !is_bundled_ui_url(url)),
         };
         self.forms += 1;
         self.form = Some(OpenForm {
@@ -1429,6 +1431,10 @@ mod tests {
         assert!(!rt.showing_server);
         assert_eq!(rt.end_form(), Some(page.clone()));
         assert!(rt.form.is_none() && rt.end_form().is_none());
+
+        // The launcher asked for the state when the server was already shown.
+        open(&mut rt, false, &page);
+        assert_eq!(rt.end_form(), Some(page.clone()));
 
         // Opened from the launcher.
         open(&mut rt, false, &launcher);
