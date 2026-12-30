@@ -511,7 +511,13 @@ fn screenshot(name: &str) {
         command
     } else if cfg!(windows) {
         let mut command = powershell();
-        command.args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $s = [System.Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height; [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Location, [System.Drawing.Point]::Empty, $s.Size); $b.Save($env:PICTURE)"]).env("PICTURE", file);
+        let script = std::env::temp_dir().join("goc-example-picture.ps1");
+        let _ = std::fs::write(&script, include_str!("picture.ps1"));
+        command
+            .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(script)
+            .env("PICTURE", file)
+            .env("APP", std::process::id().to_string());
         command
     } else {
         let mut command = std::process::Command::new("import");
