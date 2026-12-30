@@ -111,10 +111,11 @@ quits() {
 }
 quits --smoke-box "a message box open" 10
 
-# Nor for downloads, also if the Trash takes 30 seconds for each. On macOS what
-# has arrived is left where it is. The other web views remove it, or do not.
+# Nor for downloads, also if the folder takes 30 seconds to answer for each. On
+# macOS what has arrived is left. The other web views remove it, or do not.
 downloading() {
-  quits "$1" "$2 under way" 5
+  quits "$1" "$2 under way" 4
+  find "$HOME/Downloads" -name 'goc?example?long*' -exec basename {} \; 2>/dev/null | sed 's/^/smoke.sh: it leaves /' || true
   parts="$(find "$HOME/Downloads" -name 'goc example long*.csv' 2>/dev/null | wc -l || true)"
   [ "$(uname -s)" != Darwin ] || [ "$parts" -eq "$3" ] || fail "$parts parts are left, not $3"
   rm -f "$HOME/Downloads/goc example long"* "$HOME/Downloads/goc_example_long"* "$HOME/Downloads/goc example cut off"*

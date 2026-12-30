@@ -4,7 +4,6 @@
 use crate::app::{main_window, AppState};
 use crate::files::{random_hex, system_program};
 use crate::navigation::may_download;
-use crate::part::{self, FileId, Part};
 use std::collections::VecDeque;
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -21,8 +20,8 @@ const TITLE: &str = "Download failed";
 /// fail cannot keep a person from the window.
 const BOXES: usize = 3;
 const MINUTE: Duration = Duration::from_secs(60);
-/// The longest a message waits for the disk and the Trash. A Mac with many
-/// backups can take half a minute to move one file there.
+/// The longest a message waits to find out more. A folder on a network, or a disk
+/// that is asleep, can take long to answer.
 const PATIENCE: Duration = Duration::from_secs(2);
 /// The most characters of a file's name a message shows.
 const NAME_SHOWN: usize = 60;
@@ -36,14 +35,7 @@ struct Pending {
     name: String,
     /// It could not begin, and the person knows.
     told: bool,
-    /// The shell chose `file`, and nothing was there at that time.
-    fresh: bool,
-    /// What the web view made there.
-    own: Option<FileId>,
-    /// Another of the same address ended, and the web view did not say which of
-    /// them it was. So `file` may be the other's.
-    unsure: bool,
-    /// It failed, and what it left is being removed.
+    /// It failed, and it is being found out why and what is left of it.
     over: bool,
 }
 
@@ -52,8 +44,6 @@ struct Pending {
 struct Failed {
     name: String,
     file: PathBuf,
-    /// The file it was, if that is known.
-    own: Option<FileId>,
 }
 
 /// Why a download failed. Windows says. On macOS and Linux the web view knows
@@ -85,7 +75,8 @@ struct Message {
     source: Url,
     name: String,
     cause: Cause,
-    part: Part,
+    /// A part of the file may be there.
+    left: bool,
 }
 
 #[derive(Default)]
@@ -186,15 +177,11 @@ impl Downloads {
             }
             None => Ok(()),
         };
-        let none = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
         pending.push(Pending {
             url: url.clone(),
             file: destination.clone(),
             name,
             told: made.is_err(),
-            fresh: self.dir.is_some() && destination.symlink_metadata().is_err_and(none),
-            own: None,
-            unsure: false,
             over: false,
         });
         made
@@ -209,11 +196,6 @@ impl Downloads {
         let mut at = pending.iter().position(by_path);
         if at.is_none() {
             at = pending.iter().position(by_url);
-            if pending.iter().filter(|p| by_url(p)).count() > 1 {
-                for p in pending.iter_mut().filter(|p| by_url(p)) {
-                    p.unsure = true;
-                }
-            }
         }
         let Some(at) = at else {
             return if success {
@@ -234,7 +216,6 @@ impl Downloads {
         End::Failed(Some(Failed {
             name: p.name.clone(),
             file: p.file.clone(),
-            own: p.own.filter(|_| !p.unsure),
         }))
     }
 
@@ -248,21 +229,6 @@ impl Downloads {
             (Some(old), Some(new)) if old != new => {
                 pending.remove(new);
                 true
-            }
-            _ => false,
-        }
-    }
-
-    /// Looks which file the web view makes at `file`, until it has. False if there
-    /// is nothing to look for any more.
-    fn look(&self, file: &Path) -> bool {
-        let found = part::id_of(file);
-        let mut pending = self.pending.lock().unwrap();
-        let mut waits = pending.iter_mut().filter(|p| p.file == file && !p.over);
-        match waits.next() {
-            Some(p) if p.fresh && p.own.is_none() => {
-                p.own = found;
-                found.is_none()
             }
             _ => false,
         }
@@ -300,6 +266,20 @@ fn cause_in(dir: &Path) -> Cause {
     written.map_or_else(|e| Cause::of(&e), |()| Cause::Unknown)
 }
 
+/// Finds out whether anything is at the name of a download that failed, after the
+/// web view had a moment to remove it. It may be the part, or by then another
+/// program's file, so the shell only looks.
+fn is_left(file: &Path) -> bool {
+    for _ in 0..10 {
+        let there = file.symlink_metadata();
+        if there.is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    true
+}
+
 /// The web view asks to save a file from `url`. False if it may not.
 pub fn requested(
     handle: &AppHandle,
@@ -312,10 +292,6 @@ pub fn requested(
     }
     match state.downloads.begin(url, destination) {
         Ok(()) => {
-            // Only there is what a failed one leaves moved.
-            if cfg!(target_os = "macos") {
-                look_for(state.clone(), destination.clone());
-            }
             #[cfg(feature = "smoke")]
             smoke::named(destination);
             true
@@ -327,26 +303,12 @@ pub fn requested(
                 source: url.clone(),
                 name,
                 cause: Cause::of(&e),
-                part: Part::None,
+                left: false,
             };
             failed(handle, state, message, &format!(": {e}"));
             false
         }
     }
-}
-
-/// Notes which file the web view makes, as soon as it has. It is another thread's
-/// work, since the web view makes it after this returns.
-fn look_for(state: AppState, file: PathBuf) {
-    thread::spawn(move || {
-        let begun = Instant::now();
-        while state.downloads.look(&file) {
-            // At first it is a matter of milliseconds. Later a person may have
-            // to allow the folder first.
-            let soon = begun.elapsed() < Duration::from_secs(1);
-            thread::sleep(Duration::from_millis(if soon { 1 } else { 50 }));
-        }
-    });
 }
 
 /// For the smoke test of this repository's example only.
@@ -369,14 +331,15 @@ pub mod smoke {
     type Slow = (Duration, mpsc::Sender<Instant>);
     static SLOW: Mutex<Option<Slow>> = Mutex::new(None);
 
-    /// From now on the Trash takes this much longer. Says when it was asked.
-    pub fn slow_trash(longer: Duration) -> mpsc::Receiver<Instant> {
+    /// From now on the folder takes this much longer to answer. Says when it was
+    /// asked.
+    pub fn slow_folder(longer: Duration) -> mpsc::Receiver<Instant> {
         let (tell, told) = mpsc::channel();
         *SLOW.lock().unwrap() = Some((longer, tell));
         told
     }
 
-    pub(super) fn trash_is_asked() {
+    pub(super) fn folder_is_asked() {
         let slow = SLOW.lock().unwrap().clone();
         if let Some((longer, tell)) = slow {
             let _ = tell.send(Instant::now());
@@ -401,8 +364,7 @@ pub fn finished(
     cause: Cause,
 ) {
     let ended = state.downloads.end(url, path, success);
-    // This is the thread that draws the window, and quitting waits for it. What
-    // arrived stays where it is, and nobody is told.
+    // This is the thread that draws the window, and quitting waits for it.
     if state.is_quitting() {
         return;
     }
@@ -410,38 +372,35 @@ pub fn finished(
         End::Saved(file) => reveal(&file),
         End::Failed(download) => {
             let (handle, state, url) = (handle.clone(), state.clone(), url.clone());
-            thread::spawn(move || clean_up(&handle, &state, url, download, cause));
+            thread::spawn(move || look_into(&handle, &state, url, download, cause));
         }
         End::Nothing => {}
     }
 }
 
-/// Finds the cause, then clears the part away, and waits for both no longer than
+/// Finds the cause and whether a part is left, and waits for both no longer than
 /// `patience`. Without an answer by then it is `known`, and a part may be there.
-/// What became of the part later comes from the channel, and only then.
 fn in_time(
     patience: Duration,
     known: Cause,
     find: impl FnOnce() -> Cause + Send + 'static,
-    clear: impl FnOnce() -> Part + Send + 'static,
-) -> (Cause, Part, mpsc::Receiver<Part>) {
+    is_left: impl FnOnce() -> bool + Send + 'static,
+) -> (Cause, bool) {
     let begun = Instant::now();
     let (tell_cause, cause) = mpsc::channel();
-    let (tell_part, part) = mpsc::channel();
+    let (tell_left, left) = mpsc::channel();
     thread::spawn(move || {
-        // While the part is there: without it a full disk has room again.
         let _ = tell_cause.send(find());
-        let _ = tell_part.send(clear());
+        let _ = tell_left.send(is_left());
     });
-    let left = || patience.saturating_sub(begun.elapsed());
-    let cause = cause.recv_timeout(left()).unwrap_or(known);
-    let now = part.recv_timeout(left()).unwrap_or(Part::Left);
-    (cause, now, part)
+    let rest = || patience.saturating_sub(begun.elapsed());
+    let cause = cause.recv_timeout(rest()).unwrap_or(known);
+    (cause, left.recv_timeout(rest()).unwrap_or(true))
 }
 
-/// After a download that failed: sees to the part that arrived, and says so.
-/// Never on the main thread. Quitting does not wait for it.
-fn clean_up(
+/// After a download that failed: finds out why and what is left of it, and says
+/// so. Never on the main thread. Quitting does not wait for it.
+fn look_into(
     handle: &AppHandle,
     state: &AppState,
     source: Url,
@@ -451,27 +410,28 @@ fn clean_up(
     // One that never began, such as one from another site, is not looked into.
     let look = cause == Cause::Unknown && download.is_some();
     let dir = state.downloads.dir.clone().filter(|_| look);
-    let find = move || dir.map_or(cause, |dir| cause_in(&dir));
-    let at = download.as_ref().map(|d| (d.file.clone(), d.own));
-    let for_part = state.clone();
-    let clear = move || {
-        let Some((file, own)) = at else {
-            return Part::None;
-        };
-        let part = part::clear(&file, own, |file| {
+    let find = move || {
+        dir.map_or(cause, |dir| {
             #[cfg(feature = "smoke")]
-            smoke::trash_is_asked();
-            !for_part.is_quitting() && part::to_trash(file)
-        });
-        for_part.downloads.forget(&file);
-        part
+            smoke::folder_is_asked();
+            cause_in(&dir)
+        })
     };
-    let (cause, part, later) = in_time(PATIENCE, cause, find, clear);
+    let file = download.as_ref().map(|d| d.file.clone());
+    let for_file = state.clone();
+    let is_left = move || {
+        file.is_some_and(|file| {
+            let left = is_left(&file);
+            for_file.downloads.forget(&file);
+            left
+        })
+    };
+    let (cause, left) = in_time(PATIENCE, cause, find, is_left);
     let message = Message {
         source,
         name: download.map_or_else(|| "The file".into(), |d| d.name),
         cause,
-        part,
+        left,
     };
     let why = match cause {
         Cause::Folder => ": the app may not write there",
@@ -479,25 +439,20 @@ fn clean_up(
         Cause::Connection => ": the connection to the server was lost",
         Cause::Unknown => "",
     };
-    let left = match part {
-        Part::None => "",
-        Part::Trashed => "; the part that arrived is in the Trash",
-        Part::Left => "; a part of it may be there",
+    let left = if left {
+        "; a part of it may be there"
+    } else {
+        ""
     };
-    let said = failed(handle, state, message, &format!("{why}{left}"));
-    // The box is not changed, and there is no second one.
-    if said && later.recv() == Ok(Part::Trashed) {
-        state.log("the part of a download that failed is in the Trash now");
-    }
+    failed(handle, state, message, &format!("{why}{left}"));
 }
 
 /// Notes a failed download in the log, without the file's name: a log is what
-/// people send to others. Then shows it. Past [`BOXES`] it does neither, and this
-/// is false.
-fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) -> bool {
+/// people send to others. Then shows it. Past [`BOXES`] it does neither.
+fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) {
     // Stopping its server or refusing it ends a download too, and that is no news.
     if state.is_quitting() || !may_download(&message.source, state.active_origin().as_deref()) {
-        return false;
+        return;
     }
     let now = Instant::now();
     let shown = {
@@ -512,7 +467,6 @@ fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) -> 
         ));
         show_next(handle, state);
     }
-    shown
 }
 
 /// Shows the next message, if none is open, and returns at once: a download
@@ -590,10 +544,10 @@ fn sentence(message: &Message, app: &str, mac: bool) -> String {
             format!("the connection to the server, {folder}, and that the disk has room")
         }
     };
-    let left = match message.part {
-        Part::None => "",
-        Part::Trashed => " The part that arrived is in the Trash.",
-        Part::Left => " Part of the file may be in your Downloads folder.",
+    let left = if message.left {
+        " Part of the file may be in your Downloads folder."
+    } else {
+        ""
     };
     format!(
         "{} could not be saved to your Downloads folder. Check {check}, then try again.{left}",
@@ -713,7 +667,7 @@ mod tests {
             source: url("/a"),
             name: name.into(),
             cause: Cause::Unknown,
-            part: Part::None,
+            left: false,
         }
     }
 
@@ -773,43 +727,44 @@ mod tests {
     }
 
     #[test]
-    fn a_slow_trash_does_not_hold_up_what_is_said() {
+    fn a_folder_that_does_not_answer_does_not_hold_up_what_is_said() {
         let patience = Duration::from_millis(300);
-        let slow = |time, part| {
-            move || {
-                thread::sleep(Duration::from_millis(time));
-                part
-            }
-        };
-        let quick = |cause| move || cause;
+        let slow = || thread::sleep(Duration::from_millis(1500));
         let begun = Instant::now();
-        let (cause, part, later) = in_time(
-            patience,
-            Cause::Unknown,
-            quick(Cause::Disk),
-            slow(1500, Part::Trashed),
-        );
-        assert!(begun.elapsed() < Duration::from_millis(1200));
-        assert_eq!((cause, part), (Cause::Disk, Part::Left));
-        assert_eq!(later.recv(), Ok(Part::Trashed));
-
-        // A disk that does not answer has the same time, not its own.
-        let begun = Instant::now();
-        let stuck = move || {
-            thread::sleep(Duration::from_millis(1500));
+        let find = move || {
+            slow();
             Cause::Disk
         };
-        let (cause, part, _) = in_time(patience, Cause::Unknown, stuck, || Part::None);
-        assert!(begun.elapsed() < Duration::from_millis(1200));
-        assert_eq!((cause, part), (Cause::Unknown, Part::Left));
+        let said = in_time(patience, Cause::Unknown, find, || false);
+        assert_eq!(said, (Cause::Unknown, true));
+        let left = move || {
+            slow();
+            false
+        };
+        let said = in_time(patience, Cause::Unknown, || Cause::Disk, left);
+        assert_eq!(said, (Cause::Disk, true));
+        assert!(begun.elapsed() < Duration::from_millis(1400));
 
-        // In time it is known at once, and nothing comes later.
         let wait = Duration::from_secs(30);
-        let (_, part, later) = in_time(wait, Cause::Unknown, quick(Cause::Unknown), || {
-            Part::Trashed
+        let said = in_time(wait, Cause::Unknown, || Cause::Folder, || false);
+        assert_eq!(said, (Cause::Folder, false));
+    }
+
+    #[test]
+    fn what_is_left_is_only_looked_at() {
+        let home = TempDir::new();
+        let file = home.0.join("x.csv");
+        assert!(!is_left(&file));
+        std::fs::write(&file, "a pa").unwrap();
+        assert!(is_left(&file));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a pa");
+        // The web view removes it itself, but not at once.
+        let gone = file.clone();
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(250));
+            std::fs::remove_file(gone).unwrap();
         });
-        assert_eq!(part, Part::Trashed);
-        assert!(later.recv().is_err());
+        assert!(!is_left(&file));
     }
 
     #[test]
@@ -857,25 +812,12 @@ mod tests {
         to
     }
 
-    #[cfg(unix)]
     #[test]
-    fn the_file_the_web_view_made_is_known_when_it_fails() {
+    fn a_name_is_not_given_away_before_it_was_looked_at() {
         let home = TempDir::new();
         let downloads = Downloads::new(Some(home.0.clone()), None);
-        let mut file = PathBuf::from("/elsewhere/x.csv");
-        downloads.begin(&url("/a"), &mut file).unwrap();
-        assert!(downloads.look(&file), "nothing is there yet");
-        std::fs::write(&file, "a pa").unwrap();
-        assert!(!downloads.look(&file));
-        let own = part::id_of(&file);
-        // Another one that takes its place is not taken for it.
-        std::fs::rename(&file, home.0.join("away")).unwrap();
-        std::fs::write(&file, "another's").unwrap();
-        assert!(!downloads.look(&file));
-        assert_eq!(fail(&downloads, "/a").own, own);
-        assert_ne!(part::id_of(&file), own);
-
-        // Its name is not given away before that is seen to.
+        let file = part(&downloads, "/a", "x.csv");
+        assert_eq!(fail(&downloads, "/a").file, file);
         std::fs::remove_file(&file).unwrap();
         assert_eq!(part(&downloads, "/b", "x.csv"), home.0.join("x (1).csv"));
         downloads.forget(&file);
@@ -897,29 +839,6 @@ mod tests {
         std::fs::remove_file(&again).unwrap();
         assert_eq!(part(&downloads, "/c", "x.csv"), again);
         assert_eq!(fail(&downloads, "/a").file, first);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn nothing_is_known_of_two_that_cannot_be_told_apart() {
-        let home = TempDir::new();
-        let downloads = Downloads::new(Some(home.0.clone()), None);
-        for _ in 0..2 {
-            let file = part(&downloads, "/a", "x.csv");
-            assert!(!downloads.look(&file));
-        }
-        // Nobody says which of them it was.
-        let saved = downloads.end(&url("/a"), None, true);
-        assert!(matches!(saved, End::Saved(_)));
-        assert_eq!(fail(&downloads, "/a").own, None);
-
-        // One that is not where the shell chose.
-        let nowhere = Downloads::new(None, None);
-        let mut file = home.0.join("y.csv");
-        nowhere.begin(&url("/a"), &mut file).unwrap();
-        std::fs::write(&file, "a pa").unwrap();
-        assert!(!nowhere.look(&file));
-        assert_eq!(fail(&nowhere, "/a").own, None);
     }
 
     #[cfg(unix)]
@@ -996,10 +915,10 @@ mod tests {
 
     #[test]
     fn the_message_names_the_file_as_it_is_typed_on_one_line() {
-        let says = |cause, part, mac| {
+        let says = |cause, left, mac| {
             let message = Message {
                 cause,
-                part,
+                left,
                 ..message("a list.csv")
             };
             let said = sentence(&message, "Test", mac);
@@ -1007,28 +926,24 @@ mod tests {
             said.strip_prefix(start).unwrap().to_string()
         };
         assert_eq!(
-            says(Cause::Unknown, Part::None, false),
+            says(Cause::Unknown, false, false),
             "the connection to the server, that Test may use that folder, and that the disk has room, then try again."
         );
         assert_eq!(
-            says(Cause::Unknown, Part::Left, true),
+            says(Cause::Unknown, true, true),
             "the connection to the server, that Test may use that folder (System Settings > Privacy & Security > Files and Folders), and that the disk has room, then try again. Part of the file may be in your Downloads folder."
         );
         assert_eq!(
-            says(Cause::Connection, Part::None, false),
+            says(Cause::Connection, false, false),
             "the connection to the server, then try again."
         );
         assert_eq!(
-            says(Cause::Folder, Part::None, false),
+            says(Cause::Folder, false, false),
             "that Test may use that folder, then try again."
         );
         assert_eq!(
-            says(Cause::Disk, Part::None, true),
+            says(Cause::Disk, false, true),
             "that the disk has room, then try again."
-        );
-        assert_eq!(
-            says(Cause::Disk, Part::Trashed, true),
-            "that the disk has room, then try again. The part that arrived is in the Trash."
         );
         assert_eq!(shown("<b>&amp; %s.csv"), "<b>&amp; %s.csv");
         assert_eq!(shown("a\nb\0\u{202e}c"), "a\u{fffd}b\u{fffd}\u{fffd}c");

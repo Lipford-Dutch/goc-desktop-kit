@@ -18,7 +18,6 @@ mod lock;
 mod menu;
 mod navigation;
 mod origin;
-mod part;
 mod resources;
 mod says;
 mod server;

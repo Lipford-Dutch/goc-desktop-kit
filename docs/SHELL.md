@@ -182,12 +182,10 @@ what it leaves behind through its process group.
   window, with the file's name and what to check, and in the log, without the
   name. One box is open at a time, and three may come in any minute; past that a
   failure is not reported. Those that wait are dropped when the window moves to
-  another server. A page cannot open or read these boxes. The shell deletes
-  nothing: on macOS it moves the part that arrived to the Trash and says so, if
-  the file there is still the one that came there first. Anything else at that
-  name stays, and the box says that a part may be there. It says so too if the Trash
-  takes more than two seconds; the part then goes there later, and the log says
-  that. When the app quits, a part stays where it is. On Linux WebKit takes a
+  another server. A page cannot open or read these boxes. The shell does nothing to
+  what arrived: the web view removes it or leaves it, and the box says if a part
+  may be there, under the file's full name. A look at the folder that takes more
+  than two seconds is not waited for. When the app quits, nobody is told. On Linux WebKit takes a
   file that was cut short on the way for a whole one, so nothing is said.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it

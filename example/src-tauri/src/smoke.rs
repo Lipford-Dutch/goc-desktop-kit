@@ -745,7 +745,7 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
     if log.matches("a download could not be saved to").count() != 2 || log.contains("notes") {
         return Err("the log does not say, without a name, that two failed".into());
     }
-    nothing_left(d, &kept)?;
+    what_is_left(d, &kept, cfg!(target_os = "macos"))?;
     // Linux takes this one for a whole file.
     if cfg!(not(target_os = "linux")) {
         println!("smoke: waiting until there may be more boxes");
@@ -761,64 +761,96 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
             if boxes(d) != 0 {
                 return Err("a lost connection is reported twice".into());
             }
-            if cfg!(windows) && path == "/save-cut-tag" {
-                // The web view keeps this one, and the shell leaves it alone.
-                let part = part_of(d, &kept).ok_or("the part has gone")?;
-                log_ends(d, MAY_BE_THERE)?;
-                std::fs::remove_file(part).map_err(|e| e.to_string())?;
-            }
-            nothing_left(d, &kept)?;
+            // Without a tag WebView2 removes it itself. WebKit on macOS never does.
+            let stays = cfg!(target_os = "macos") || path == "/save-cut-tag";
+            what_is_left(d, &kept, stays)?;
         }
         // On Linux WebKit itself removes what is there, whoever put it there.
         others_files(d, &kept)?;
-        #[cfg(target_os = "macos")]
-        slow_trash(d, &kept)?;
         #[cfg(windows)]
         two_of_one_address(d, &kept)?;
     }
-    Ok(())
-}
-
-/// The part that arrived has the full name, and would be taken for the file.
-fn nothing_left(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
-    if download_files(d)? != kept {
-        return Err("a part of a failed download is left".into());
-    }
-    println!("smoke: no part of it is left, and the other files are");
-    Ok(())
-}
-
-/// The Trash of a Mac with many backups takes half a minute for one file.
-#[cfg(target_os = "macos")]
-fn slow_trash(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
     println!("smoke: waiting until there may be more boxes");
     thread::sleep(Duration::from_secs(61));
-    let asked = goc_desktop::smoke::slow_trash(Duration::from_secs(30));
-    click_download(d, "/save-cut-tag")?;
+    // Windows says why it failed, so there the shell does not ask the folder.
+    if cfg!(not(windows)) {
+        slow_folder(d, &kept)?;
+    }
+    later_file(d)
+}
+
+/// Whether a part `stays` is the web view's choice. The log says it as the box
+/// does. The next step begins without one.
+fn what_is_left(d: &Driver, kept: &[std::path::PathBuf], stays: bool) -> Result<(), String> {
+    let parts = download_files(d)?.len() - kept.len();
+    if stays != (parts > 0) || stays != log_ends(d, MAY_BE_THERE).is_ok() {
+        return Err(format!(
+            "{parts} parts are left, and the log says otherwise"
+        ));
+    }
+    println!("smoke: the box and the log say whether a part is left");
+    remove_parts(d, kept)
+}
+
+fn remove_parts(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    while let Some(part) = part_of(d, kept) {
+        println!("smoke: the part is called {:?}", download_name(&part));
+        std::fs::remove_file(part).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// A folder on a network, or a disk that is asleep, can take long to answer.
+fn slow_folder(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    let asked = goc_desktop::smoke::slow_folder(Duration::from_secs(30));
+    click_download(d, "/save-broken?1")?;
     let asked = asked.recv_timeout(WAIT).map_err(|e| e.to_string())?;
-    eventually("a failure is reported while the Trash is slow", || {
+    eventually("a failure is reported while the folder is slow", || {
         boxes(d) == 1
     })?;
     let took = asked.elapsed();
     println!("smoke: that took {took:?}");
-    if took > Duration::from_secs(5) {
-        return Err("the box waited for the Trash".into());
+    if took > Duration::from_secs(4) {
+        return Err("the box waited for the folder".into());
     }
     log_ends(d, MAY_BE_THERE)?;
-    part_of(d, kept).ok_or("the part is gone before the Trash has it")?;
     close_box(d);
-    eventually("the part goes there later", || part_of(d, kept).is_none())?;
-    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
-    eventually("the log says that, and no box", || {
-        let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
-        log.contains("the part of a download that failed is in the Trash now")
-    })?;
-    thread::sleep(Duration::from_secs(1));
-    if boxes(d) != 0 {
-        return Err("the same failure is reported twice".into());
+    eventually("and that can be closed", || boxes(d) == 0)?;
+    goc_desktop::smoke::slow_folder(Duration::ZERO);
+    remove_parts(d, kept)
+}
+
+/// After the message a person saves the file again, with another program. That
+/// one stays, however much later.
+fn later_file(d: &Driver) -> Result<(), String> {
+    let (tell, told) = mpsc::channel();
+    goc_desktop::smoke::when_named(move |file| {
+        let _ = tell.send(file.to_owned());
+    });
+    click_download(d, "/save-broken?2")?;
+    let file = told.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+    eventually("a download fails", || boxes(d) == 1)?;
+    // As most programs save: a new file takes the place of what was there.
+    let new = file.with_extension("new");
+    std::fs::write(&new, OTHERS)
+        .and_then(|()| std::fs::rename(&new, &file))
+        .map_err(|e| e.to_string())?;
+    let saved = Instant::now();
+    close_box(d);
+    for seconds in [1, 5, 40] {
+        thread::sleep(Duration::from_secs(seconds).saturating_sub(saved.elapsed()));
+        let now = std::fs::read_to_string(&file);
+        if now.as_deref().ok() != Some(OTHERS) {
+            return Err(format!(
+                "after {seconds} s the other program's file is {now:?}"
+            ));
+        }
+        println!("smoke: after {seconds} s the other program's file is there, and whole");
     }
-    goc_desktop::smoke::slow_trash(Duration::ZERO);
-    Ok(())
+    if boxes(d) != 0 {
+        return Err("a failure is reported twice".into());
+    }
+    std::fs::remove_file(file).map_err(|e| e.to_string())
 }
 
 /// Both are cut off and tried again, and WebView2 does not say which is which.
@@ -857,7 +889,6 @@ fn two_of_one_address(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), Str
 }
 
 const MAY_BE_THERE: &str = "a part of it may be there";
-const IN_THE_TRASH: &str = "the part that arrived is in the Trash";
 
 /// What the log says of the last failed download, as the box does.
 fn log_ends(d: &Driver, with: &str) -> Result<(), String> {
@@ -887,64 +918,43 @@ fn others_files(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
         thread::sleep(Duration::from_millis(500));
         part_of(d, kept).ok_or("the part has gone".to_string())
     };
-    let save = |file: &std::path::Path| {
-        std::fs::write(file, OTHERS)?;
-        // Finds it again wherever it goes.
-        std::fs::File::open(file).map(|open| (file.to_owned(), open))
-    };
+    let save = |file: &std::path::Path| std::fs::write(file, OTHERS).map(|()| file.to_owned());
 
     println!("smoke: the part is moved, and a file saved there");
     click_download(d, "/save-cut-tag")?;
     let file = part()?;
     let saved = std::fs::rename(&file, data.join("moved part")).and_then(|()| save(&file));
-    // It is another file than the part, so the shell may not even move it.
-    others_file(d, kept, saved, true)?;
+    others_file(d, kept, saved)?;
 
     println!("smoke: a file is written over the part");
     click_download(d, "/save-cut-tag")?;
     let saved = save(&part()?);
-    others_file(d, kept, saved, false)?;
+    others_file(d, kept, saved)?;
 
     println!("smoke: a file comes before the web view's");
     let (tell, told) = mpsc::channel();
     goc_desktop::smoke::when_named(move |file| {
-        let saved = std::fs::write(file, OTHERS);
-        let open = saved.and_then(|()| std::fs::File::open(file));
-        let _ = tell.send(open.map(|open| (file.to_owned(), open)));
+        let _ = tell.send(std::fs::write(file, OTHERS).map(|()| file.to_owned()));
     });
     click_download(d, "/save-cut-tag")?;
     let saved = told.recv_timeout(WAIT).map_err(|e| e.to_string())?;
-    others_file(d, kept, saved, false)
+    others_file(d, kept, saved)
 }
 
 const OTHERS: &str = "another program's file";
 
-/// Waits for the failure, and sees what became of the other program's file. With
-/// `stays` the shell can tell that it is not the part.
+/// Waits for the failure, and sees what became of the other program's file.
 fn others_file(
     d: &Driver,
     kept: &[std::path::PathBuf],
-    saved: std::io::Result<(std::path::PathBuf, std::fs::File)>,
-    stays: bool,
+    saved: std::io::Result<std::path::PathBuf>,
 ) -> Result<(), String> {
     eventually("the failure is reported", || boxes(d) == 1)?;
     close_box(d);
     eventually("and that can be closed", || boxes(d) == 0)?;
     match saved {
         Err(e) => println!("smoke: the system did not let another program do that: {e}"),
-        // The shell has no code there that touches a file.
-        Ok((file, _)) if cfg!(windows) && !file.exists() => {
-            println!("smoke: WebView2 removed the other program's file");
-        }
-        Ok((file, _)) if stays && !file.exists() => {
-            return Err("a file that is not the part was moved".into());
-        }
-        Ok((file, mut open)) if !file.exists() => {
-            in_the_trash(&mut open)?;
-            log_ends(d, IN_THE_TRASH)?;
-            println!("smoke: the other program's file is in the Trash, and the box says so");
-        }
-        Ok((file, _)) => {
+        Ok(file) => {
             log_ends(d, MAY_BE_THERE)?;
             let now = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
             if now == OTHERS {
@@ -957,31 +967,7 @@ fn others_file(
         }
     }
     // WebView2 may have made one of its own with another name.
-    while let Some(file) = part_of(d, kept) {
-        println!("smoke: it leaves {:?}", download_name(&file));
-        std::fs::remove_file(file).map_err(|e| e.to_string())?;
-    }
-    Ok(())
-}
-
-/// The file that was opened at its old name is all there, and has a name still.
-#[cfg(unix)]
-fn in_the_trash(open: &mut std::fs::File) -> Result<(), String> {
-    use std::os::unix::fs::MetadataExt;
-    let mut text = String::new();
-    std::io::Read::read_to_string(open, &mut text).map_err(|e| e.to_string())?;
-    let names = open.metadata().map_err(|e| e.to_string())?.nlink();
-    if text != OTHERS || names != 1 {
-        return Err(format!(
-            "the other program's file is gone: {names} {text:?}"
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn in_the_trash(_: &mut std::fs::File) -> Result<(), String> {
-    Err("nothing is moved here".into())
+    remove_parts(d, kept)
 }
 
 /// Quits while a message box is open. `smoke.sh` says how long that may take.
@@ -1002,8 +988,8 @@ fn run_box(d: &Driver) -> Result<&'static str, String> {
     Ok(PASSED)
 }
 
-/// Quits while downloads are under way and the Trash is slow. What has arrived
-/// stays, and `smoke.sh` says how long quitting may take.
+/// Quits while downloads are under way and the folder is slow to answer.
+/// `smoke.sh` says how long quitting may take.
 fn run_downloads(d: &Driver, count: usize) -> Result<&'static str, String> {
     d.holds("the bundled server is shown", ON_SERVER)?;
     // WebKit on Linux has a second file for each, with another ending.
@@ -1011,14 +997,20 @@ fn run_downloads(d: &Driver, count: usize) -> Result<&'static str, String> {
         let name = download_name(file);
         name.starts_with("goc example long") && name.ends_with(".csv")
     };
-    let asked = goc_desktop::smoke::slow_trash(Duration::from_secs(30));
+    let asked = goc_desktop::smoke::slow_folder(Duration::from_secs(30));
     for which in 1..=count {
         click_download(d, &format!("/save-long?{which}"))?;
         eventually("a download is under way", || {
             download_files(d).is_ok_and(|files| files.iter().filter(|f| long(f)).count() == which)
         })?;
     }
-    // And with one that has failed, whose part is on its way to the Trash.
+    for file in download_files(d)? {
+        println!(
+            "smoke: while it runs it is called {:?}",
+            download_name(&file)
+        );
+    }
+    // And with one that has failed and is being looked into.
     if cfg!(target_os = "macos") && count > 1 {
         click_download(d, "/save-cut-tag")?;
         asked.recv_timeout(WAIT).map_err(|e| e.to_string())?;

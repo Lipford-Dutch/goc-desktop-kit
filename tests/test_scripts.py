@@ -507,7 +507,6 @@ class SharedPackages(unittest.TestCase):
             for name in [
                 "objc2",
                 "objc2-app-kit",
-                "objc2-foundation",
                 "webview2-com",
                 "windows-core",
             ]:
