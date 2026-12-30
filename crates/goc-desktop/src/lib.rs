@@ -11,6 +11,7 @@
 //! `goc-desktop:default` to local pages only.
 
 mod app;
+mod downloads;
 mod files;
 mod launcher;
 mod lock;

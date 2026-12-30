@@ -170,9 +170,17 @@ what it leaves behind through its process group.
   Google, unless the app sets `OutsideLinks::NewWindow`; then they do nothing.
   Whatever the app says, the window never goes there. Opening the browser
   happens only while the window is in front, at most once in 2 seconds and 5
-  times a minute. Downloads come only from the server in use, and go to
-  the Downloads folder, which then opens. Where a Linux system has none set, that
-  is `~/Downloads`.
+  times a minute.
+- **Downloads** come only from the server in use and go to the Downloads folder.
+  Finder or Explorer then shows the file; on Linux the folder opens. Where a
+  Linux system has no such folder set, it is `~/Downloads`. A second file of the
+  same name, also one that comes at the same time, is called "name (1).pdf".
+- **A download that fails** is reported in the system's own message box on the
+  window, with the file's name and what to check, and in the log, without the
+  name. One box is open at a time, and three may come in any minute; past that a
+  failure is not reported. Those that wait are dropped when the window moves to
+  another server. A page cannot open or read these boxes. On Linux WebKit takes a
+  file that was cut short on the way for a whole one, so nothing is said of it.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it
   stops by itself the window says so, and Retry goes back to the page that was

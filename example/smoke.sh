@@ -87,6 +87,13 @@ run --smoke-prepare "the run with a step that fails failed"
 ! running || fail "the step before the server outlived the app"
 rm "$data/prepare-slowly"
 
+# Quitting does not wait for a person to close a message box.
+run --smoke-box "the run that quits with a message box open failed"
+[ -e "$data/quit-asked" ] || fail "the app did not quit with a message box open"
+took=$(($(date +%s) - $(date -r "$data/quit-asked" +%s)))
+[ "$took" -le 10 ] || fail "quitting with a message box open took $took seconds"
+! running || fail "the server is still running after quitting with a message box open"
+
 # On macOS Tauri will not say where the files of an app opened through a
 # symlink are, so from here on it runs that way.
 if [ "$(uname -s)" = Darwin ]; then
@@ -108,7 +115,7 @@ cat > "$config/server-profiles.json" <<'JSON'
 JSON
 run --smoke-refused "the run with a refused server failed"
 ! running || fail "the server is still running after the second run"
-[ "$(grep -c '^stopping$' "$data/example.log")" -eq 5 ] || fail "closing its input did not stop the server"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq 6 ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
   grep -q "$kept" "$config/server-profiles.json" || fail "$kept was lost from the saved servers"
 done

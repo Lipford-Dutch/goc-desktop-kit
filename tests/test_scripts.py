@@ -418,6 +418,12 @@ case "$1" in
     echo '"Nobody"' > "$config/server-profiles.json"; echo 1 > "$data/local-port" ;;
   --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log" ;;
   --smoke-prepare) touch "$data/prepare-slowly" ;;
+  --smoke-box) echo stopping >> "$data/example.log"
+    case "${FAIL-}" in
+      "box unasked") ;;
+      "box slow") touch -t 200001010000 "$data/quit-asked" ;;
+      *) touch "$data/quit-asked" ;;
+    esac ;;
   --smoke-refused) echo stopping >> "$data/example.log"; echo rejected_profiles >> "$config/server-profiles.json" ;;
 esac
 case "${FAIL-}" in
@@ -462,7 +468,7 @@ class Smoke(unittest.TestCase):
                 self.assertTrue(done.stdout.endswith("smoke.sh: passed\n"))
 
     def test_an_app_that_does_not(self):
-        runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-refused"]
+        runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-box", "--smoke-refused"]
         # Its exit code is 0 in all of these but the last.
         for fail, why in [
             *((f"{run} failed", "a check failed") for run in runs),
@@ -472,6 +478,8 @@ class Smoke(unittest.TestCase):
             ("again failed, then passed", "the app that came back failed: a check failed"),
             ("again passed, then failed", "the app that came back failed: a check failed"),
             ("again passed, then more", "the app that came back failed: it did not say that it passed"),
+            ("box unasked", "did not quit with a message box open"),
+            ("box slow", "quitting with a message box open took"),
             ("--smoke exit", "exit code 3"),
         ]:
             with self.subTest(fail):

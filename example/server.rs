@@ -83,6 +83,23 @@ fn reply(stream: &mut TcpStream, status: &str, body: &str) {
     );
 }
 
+/// A file to save. Its last part comes `seconds` after the first, and breaks
+/// the rules of HTTP if it is `broken`.
+fn save_as(stream: &mut TcpStream, name: &str, seconds: u64, broken: bool) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"{name}\"\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\na \r\n"
+    );
+    let _ = stream.flush();
+    std::thread::sleep(std::time::Duration::from_secs(seconds));
+    let last = if broken {
+        "no number\r\n"
+    } else {
+        "4\r\nfile\r\n0\r\n\r\n"
+    };
+    let _ = stream.write_all(last.as_bytes());
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(port), Some(data)) = (args.next(), args.next()) else {
@@ -132,11 +149,12 @@ fn main() {
                 reply(&mut stream, "200 OK", "running");
             }
             "/job" => reply(&mut stream, "200 OK", &job.state()),
-            "/goc-example-smoke.html" => reply(
-                &mut stream,
-                "200 OK\r\nContent-Disposition: attachment",
-                "a file",
-            ),
+            // For the smoke test: files to save.
+            "/save" => save_as(&mut stream, "goc example v1.2.pdf", 0, false),
+            "/save-slowly?1" | "/save-slowly?2" => {
+                save_as(&mut stream, "goc example at once.csv", 3, false)
+            }
+            "/save-broken" => save_as(&mut stream, "goc example contacts &amp; notes.csv", 1, true),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

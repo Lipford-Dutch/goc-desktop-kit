@@ -1,12 +1,14 @@
 //! `goc-example-desktop --smoke` drives the running app through its own window
 //! and exits 0 if the shell behaves. `--smoke-refused` does the same with the
 //! list of servers `smoke.sh` writes, and `--smoke-relaunch` opens the app again
-//! while it is quitting, and `--smoke-prepare` has the step before the server
-//! fail and then take too long. CI runs it on macOS, Windows and Linux:
+//! while it is quitting, `--smoke-prepare` has the step before the server
+//! fail and then take too long, and `--smoke-box` quits while a message box is
+//! open. CI runs it on macOS, Windows and Linux:
 //! it is what shows that the page, the commands and the rules in the crate
 //! work inside a real app.
 
 use serde_json::Value;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -22,6 +24,7 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                 Some("--smoke-refused") => run_refused,
                 Some("--smoke-relaunch") => run_relaunch,
                 Some("--smoke-prepare") => run_prepare,
+                Some("--smoke-box") => run_box,
                 _ => return,
             };
             if matches!(event, RunEvent::Ready) {
@@ -37,6 +40,10 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                             1
                         }
                     };
+                    #[cfg(target_os = "macos")]
+                    if std::env::args().any(|a| a == "--smoke-box") {
+                        return quit_from_the_dock(&app);
+                    }
                     app.exit(code);
                 });
             }
@@ -144,9 +151,7 @@ fn run(d: &Driver) -> Result<&'static str, String> {
     d.job_is("a job is running", "running")?;
 
     run_menu(d)?;
-    if cfg!(target_os = "linux") {
-        download(d)?;
-    }
+    downloads(d)?;
 
     // The launcher: the crate's page, with this app's name and colours.
     d.js("location.href = navigator.userAgent.includes('Windows') ? 'http://tauri.localhost/index.html?view=switcher' : 'tauri://localhost/index.html?view=switcher'; 0");
@@ -538,23 +543,301 @@ fn send(d: &Driver, what: &str, sent: &str, why: &str) -> Result<(), String> {
     d.holds(what, &format!("(window.__sent || '').includes('{why}')"))
 }
 
-/// Where a system has no setting for downloads, as CI's has not.
-fn download(d: &Driver) -> Result<(), String> {
-    let home = d.app.path().home_dir().map_err(|e| e.to_string())?;
-    let dir = d.app.path().download_dir();
-    let file = dir
-        .unwrap_or(home.join("Downloads"))
-        .join("goc-example-smoke.html");
-    d.js("location.href = '/goc-example-smoke.html'; 0");
+fn eventually(what: &str, is: impl Fn() -> bool) -> Result<(), String> {
     let deadline = Instant::now() + WAIT;
-    while std::fs::read_to_string(&file).ok().as_deref() != Some("a file") {
+    while !is() {
         if Instant::now() > deadline {
-            return Err(format!("the download is not at {}", file.display()));
+            return Err(format!("not so: {what}"));
         }
         thread::sleep(Duration::from_millis(50));
     }
-    println!("smoke: a download goes to the Downloads folder");
-    std::fs::remove_file(&file).map_err(|e| e.to_string())
+    println!("smoke: {what}");
+    Ok(())
+}
+
+/// The person's folder, and the files the downloads here make in it.
+fn download_files(d: &Driver) -> Result<Vec<std::path::PathBuf>, String> {
+    let home = d.app.path().home_dir().map_err(|e| e.to_string())?;
+    // Linux has no setting for downloads where nobody made one, as in CI.
+    let dir = d.app.path().download_dir();
+    let dir = dir.unwrap_or(home.join("Downloads"));
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            name.starts_with("goc example ")
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Asks for a file as a link in a page does, without leaving the page.
+fn click_download(d: &Driver, path: &str) {
+    d.js(&format!(
+        "{{ const a = document.createElement('a'); a.href = '{path}'; a.download = ''; document.body.append(a); a.click(); }} 0"
+    ));
+}
+
+/// Where downloads go, what they are called there, and what is said when one
+/// fails.
+fn downloads(d: &Driver) -> Result<(), String> {
+    let left = download_files(d)?;
+    if !left.is_empty() {
+        return Err(format!("{left:?} are already there; not touching them"));
+    }
+    let there = |names: &[&str]| {
+        let files = download_files(d).unwrap_or_default();
+        files.len() == names.len()
+            && files.iter().zip(names).all(|(file, name)| {
+                file.ends_with(name)
+                    && std::fs::read_to_string(file).ok().as_deref() == Some("a file")
+            })
+    };
+    let result = (|| {
+        click_download(d, "/save");
+        eventually("a download goes to the Downloads folder", || {
+            there(&["goc example v1.2.pdf"])
+        })?;
+        shown_in_its_folder(&download_files(d)?[0])?;
+        click_download(d, "/save");
+        let both = ["goc example v1.2 (1).pdf", "goc example v1.2.pdf"];
+        eventually("the second of a name is numbered before its ending", || {
+            there(&both)
+        })?;
+        click_download(d, "/save-slowly?1");
+        thread::sleep(Duration::from_millis(500));
+        click_download(d, "/save-slowly?2");
+        eventually("two of a name at the same time are both kept", || {
+            there(&[
+                "goc example at once (1).csv",
+                "goc example at once.csv",
+                both[0],
+                both[1],
+            ])
+        })?;
+        failed_downloads(d)
+    })();
+    for file in download_files(d)? {
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    result
+}
+
+fn failed_downloads(d: &Driver) -> Result<(), String> {
+    d.holds(
+        "a server's page asks its questions with the browser's own confirm",
+        "[alert, confirm, prompt].every(f => /native code/.test(f))",
+    )?;
+    let kept = download_files(d)?;
+    for _ in 0..2 {
+        click_download(d, "/save-broken");
+        thread::sleep(Duration::from_millis(500));
+    }
+    eventually("a download that fails is reported in a message box", || {
+        boxes(d) == 1
+    })?;
+    d.holds(
+        "while it is open the window goes on working",
+        "(window.__beat = (window.__beat || 0) + 1) > 3",
+    )?;
+    // Finder or Explorer may be in front. On a screen with no window manager, as
+    // CI's Linux has, this would put the window before its own box.
+    if let Some(win) = d
+        .app
+        .get_webview_window("main")
+        .filter(|_| !cfg!(target_os = "linux"))
+    {
+        let _ = win.set_focus();
+    }
+    screenshot("GOC_EXAMPLE_BOX_SCREENSHOT");
+    if boxes(d) != 1 {
+        return Err(format!("{} message boxes are open", boxes(d)));
+    }
+    let count = AtomicUsize::new(0);
+    eventually(
+        "the second waits for the first, and both can be closed",
+        || {
+            if boxes(d) == 1 {
+                count.fetch_add(1, Ordering::SeqCst);
+                close_box(d);
+                // It is gone at once, and the next one takes a moment.
+                thread::sleep(Duration::from_secs(1));
+            }
+            boxes(d) == 0
+        },
+    )?;
+    let count = count.into_inner();
+    if count != 2 {
+        return Err(format!("{count} message boxes came, not 2"));
+    }
+    d.js("location.href = '/after'; 0");
+    d.holds(
+        "the window still answers afterwards",
+        "location.pathname === '/after'",
+    )?;
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
+    if log.matches("a download could not be saved to").count() != 2 || log.contains("notes") {
+        return Err("the log does not say, without a name, that two failed".into());
+    }
+    let left = download_files(d)?;
+    if left != kept {
+        println!("smoke: what failed left {:?}", left.last());
+    }
+    Ok(())
+}
+
+/// Quits while a message box is open. `smoke.sh` says how long that may take.
+fn run_box(d: &Driver) -> Result<&'static str, String> {
+    d.holds("the bundled server is shown", ON_SERVER)?;
+    for _ in 0..2 {
+        click_download(d, "/save-broken");
+        thread::sleep(Duration::from_millis(500));
+    }
+    eventually("a message box is open, and one more waits", || {
+        boxes(d) == 1
+    })?;
+    for file in download_files(d)? {
+        std::fs::remove_file(file).map_err(|e| e.to_string())?;
+    }
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())?;
+    Ok(PASSED)
+}
+
+#[cfg(not(target_os = "macos"))]
+const BOX: &str = "Download failed";
+
+/// How many message boxes are open.
+#[cfg(target_os = "linux")]
+fn boxes(_: &Driver) -> usize {
+    xdotool(&["search", "--onlyvisible", "--name", BOX])
+        .lines()
+        .count()
+}
+
+#[cfg(target_os = "linux")]
+fn close_box(_: &Driver) {
+    let found = xdotool(&["search", "--onlyvisible", "--name", BOX]);
+    if let Some(id) = found.lines().next() {
+        xdotool(&["windowfocus", "--sync", id, "key", "Return"]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn xdotool(args: &[&str]) -> String {
+    let out = std::process::Command::new("xdotool").args(args).output();
+    let out = out.expect("the smoke test needs xdotool");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Does something with the message on the window, on the only thread that may.
+#[cfg(target_os = "macos")]
+fn with_sheet<T: Send + 'static>(
+    d: &Driver,
+    then: impl FnOnce(Option<&objc2_app_kit::NSWindow>) -> T + Send + 'static,
+) -> Option<T> {
+    let (tell, told) = mpsc::channel();
+    let win = d.app.get_webview_window("main")?;
+    let main = win.clone();
+    win.run_on_main_thread(move || {
+        let Ok(window) = main.ns_window() else { return };
+        let window: &objc2_app_kit::NSWindow = unsafe { &*window.cast() };
+        let _ = tell.send(then(window.attachedSheet().as_deref()));
+    })
+    .ok()?;
+    told.recv_timeout(Duration::from_secs(5)).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn boxes(d: &Driver) -> usize {
+    with_sheet(d, |sheet| sheet.is_some()).map_or(0, usize::from)
+}
+
+#[cfg(target_os = "macos")]
+fn close_box(d: &Driver) {
+    with_sheet(d, |sheet| {
+        if let Some(ok) = sheet.and_then(|sheet| sheet.defaultButtonCell()) {
+            unsafe { ok.performClick(None) };
+        }
+    });
+}
+
+/// The windows of that name, of any program: `smoke.sh` runs one at a time.
+#[cfg(windows)]
+fn box_windows() -> Vec<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowExW;
+    let name: Vec<u16> = BOX.encode_utf16().chain([0]).collect();
+    let mut found = vec![];
+    let mut last = std::ptr::null_mut();
+    loop {
+        let none = std::ptr::null_mut();
+        last = unsafe { FindWindowExW(none, last, std::ptr::null(), name.as_ptr()) };
+        if last.is_null() {
+            return found;
+        }
+        found.push(last);
+    }
+}
+
+#[cfg(windows)]
+fn boxes(_: &Driver) -> usize {
+    box_windows().len()
+}
+
+#[cfg(windows)]
+fn close_box(_: &Driver) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, IDOK, WM_COMMAND};
+    for window in box_windows() {
+        unsafe { PostMessageW(window, WM_COMMAND, IDOK as usize, 0) };
+    }
+}
+
+/// Finder and Explorer say which file they show. Linux only opens the folder.
+fn shown_in_its_folder(file: &std::path::Path) -> Result<(), String> {
+    let mut ask = if cfg!(target_os = "macos") {
+        let mut ask = std::process::Command::new("osascript");
+        ask.args([
+            "-e",
+            "tell application \"Finder\" to get POSIX path of (selection as alias)",
+        ]);
+        ask
+    } else if cfg!(windows) {
+        let mut ask = powershell();
+        ask.args(["-NoProfile", "-Command", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject Shell.Application).Windows() | ForEach-Object { $_.Document.SelectedItems() | ForEach-Object { $_.Path } }"]);
+        ask
+    } else {
+        return Ok(());
+    };
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let out = ask.output().map_err(|e| e.to_string())?;
+        let said = String::from_utf8_lossy(&out.stdout);
+        if said.lines().any(|line| std::path::Path::new(line) == file) {
+            println!("smoke: and is shown there");
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            let why = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("{} is not shown: {said} {why}", file.display()));
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// What the Dock does to quit an app, or macOS when it shuts down.
+#[cfg(target_os = "macos")]
+fn quit_from_the_dock(app: &AppHandle) {
+    let _ = app.run_on_main_thread(|| {
+        let here = objc2_app_kit::NSApplication::sharedApplication(
+            objc2::MainThreadMarker::new().expect("the main thread"),
+        );
+        here.terminate(None);
+    });
 }
 
 fn run_refused(d: &Driver) -> Result<&'static str, String> {

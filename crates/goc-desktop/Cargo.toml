@@ -14,6 +14,9 @@ tauri-plugin = { version = "2", features = ["build"] }
 
 [dependencies]
 rand = "0.8"
+# The system's own message box, for a failed download. Not tauri-plugin-dialog,
+# which is this with a script in every page that replaces `alert` and `confirm`.
+rfd = { version = "0.18", default-features = false, features = ["gtk3"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2", features = [] }
@@ -35,3 +38,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
+
+# So that a message on the window does not keep the app from quitting. Tauri has
+# it already.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow"] }

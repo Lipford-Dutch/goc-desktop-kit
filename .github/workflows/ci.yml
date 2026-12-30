@@ -47,7 +47,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb dbus-x11 imagemagick
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev xvfb dbus-x11 imagemagick xdotool
       - name: Format
         if: runner.os == 'Linux'
         run: |
@@ -68,6 +68,7 @@ jobs:
       - name: Run the example
         env:
           GOC_EXAMPLE_SCREENSHOT: ${{ runner.temp }}/pictures/form.png
+          GOC_EXAMPLE_BOX_SCREENSHOT: ${{ runner.temp }}/pictures/failed-download.png
           GOC_EXAMPLE_STEP_SCREENSHOT: ${{ runner.temp }}/pictures/failed-step.png
         run: |
           app=example/src-tauri/target/release/goc-example-desktop
