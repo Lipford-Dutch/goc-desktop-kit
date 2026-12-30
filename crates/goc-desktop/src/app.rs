@@ -1072,7 +1072,9 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
         .on_page_load(move |_, page| {
             for_page.runtime().page_changed(page.url());
             #[cfg(target_os = "macos")]
-            crate::mac_questions::arrived();
+            if page.event() == tauri::webview::PageLoadEvent::Started {
+                crate::mac_questions::arrived();
+            }
         })
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
