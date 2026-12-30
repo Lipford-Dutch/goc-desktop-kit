@@ -47,6 +47,11 @@ impl HttpPolicy {
     }
 }
 
+/// The full stops the parser takes for an ordinary one. Some keyboards, such as
+/// Japanese and Chinese ones, type them.
+const OTHER_FULL_STOPS: [char; 3] = ['。', '．', '｡'];
+const FULL_STOP_HINT: &str = "Use a period (.) between the parts of the server name.";
+
 /// Checks a server address a person typed or a file held, and returns it as
 /// `scheme://host[:port]`.
 ///
@@ -96,6 +101,9 @@ pub fn validate_and_normalize_origin(raw: &str, policy: HttpPolicy) -> Result<St
         .split_once("://")
         .map(|(_, rest)| rest.strip_suffix('/').unwrap_or(rest))
         .unwrap_or_default();
+    if typed.contains(OTHER_FULL_STOPS) {
+        return Err(FULL_STOP_HINT.into());
+    }
     if typed.is_empty()
         || typed.contains(['/', '\\', '@'])
         || trimmed.contains(char::is_control)
@@ -310,6 +318,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn another_kind_of_full_stop_is_refused_with_a_hint() {
+        for host in ["例え。jp", "例え．jp:8443", "例え｡jp/", "app。example.org"] {
+            for policy in [ThisComputer, PrivateNetworks] {
+                assert_eq!(
+                    validate_and_normalize_origin(&format!("https://{host}"), policy),
+                    Err(FULL_STOP_HINT.into()),
+                    "{host}"
+                );
+            }
+        }
+        // Not for what else is wrong with an address.
+        for input in ["https://ａpp.example.org", "https://例え.jp/a。b"] {
+            assert_ne!(check(input), Err(FULL_STOP_HINT.into()), "{input}");
+        }
+    }
+
+    #[test]
+    fn the_hint_knows_every_full_stop_the_parser_does() {
+        let all: Vec<char> = ('\u{80}'..=char::MAX)
+            .filter(|c| {
+                Url::parse(&format!("https://a{c}b")).is_ok_and(|u| u.host_str() == Some("a.b"))
+            })
+            .collect();
+        assert_eq!(all, OTHER_FULL_STOPS);
     }
 
     #[test]
