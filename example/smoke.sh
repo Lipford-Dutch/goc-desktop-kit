@@ -39,7 +39,7 @@ start() {
   # One that never ends would keep CI waiting and say nothing.
   while kill -0 "$pid" 2>/dev/null; do
     turns=$((turns + 1))
-    if [ "$turns" -gt "${GOC_EXAMPLE_LIMIT:-3000}" ]; then
+    if [ "$turns" -gt "${GOC_EXAMPLE_LIMIT:-4500}" ]; then
       kill -9 "$pid" || true
       cat "$said"
       fail "$2: it did not end"

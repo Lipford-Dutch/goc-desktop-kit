@@ -38,8 +38,8 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }
-# How a download ended, and why. These are what Tauri draws the window with, so
-# they must be the versions it has.
+# How a download ended, and why. Tauri has both already, and hands over its
+# types, so another version than Tauri's does not build.
 webview2-com = "0.39"
 windows-core = "0.62"
 

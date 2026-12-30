@@ -744,11 +744,21 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
     nothing_left(d, &kept)?;
     // Linux takes this one for a whole file.
     if cfg!(not(target_os = "linux")) {
-        click_download(d, "/save-cut")?;
-        eventually("a lost connection is reported too", || boxes(d) == 1)?;
-        close_box(d);
-        eventually("and that can be closed", || boxes(d) == 0)?;
-        nothing_left(d, &kept)?;
+        println!("smoke: waiting until there may be more boxes");
+        thread::sleep(Duration::from_secs(61));
+        for path in ["/save-cut", "/save-cut-tag"] {
+            println!("smoke: {path}");
+            click_download(d, path)?;
+            eventually("a lost connection is reported", || boxes(d) == 1)?;
+            close_box(d);
+            eventually("and that can be closed", || boxes(d) == 0)?;
+            // Longer than any of the web view's own tries.
+            thread::sleep(Duration::from_secs(8));
+            if boxes(d) != 0 {
+                return Err("a lost connection is reported twice".into());
+            }
+            nothing_left(d, &kept)?;
+        }
     }
     Ok(())
 }

@@ -101,12 +101,12 @@ fn save_as(stream: &mut TcpStream, name: &str, seconds: u64, broken: bool) {
     let _ = stream.write_all(last.as_bytes());
 }
 
-/// A download whose connection is lost before all of it is there. With a tag the
-/// web view on Windows keeps the part, to go on from there.
-fn cut_off(stream: &mut TcpStream) {
+/// A download whose connection is lost before all of it is there. With a `tag`
+/// the web view on Windows keeps the part, to go on from there.
+fn cut_off(stream: &mut TcpStream, tag: &str) {
     let _ = write!(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut off.csv\"\r\nETag: \"1\"\r\nAccept-Ranges: bytes\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut off.csv\"\r\n{tag}Content-Length: 1000\r\nConnection: close\r\n\r\n"
     );
     let _ = stream.write_all(&[b'a'; 500]);
     let _ = stream.flush();
@@ -184,7 +184,8 @@ fn main() {
             "/save-broken?1" | "/save-broken?2" => {
                 save_as(&mut stream, "goc example contacts & notes.csv", 4, true)
             }
-            "/save-cut" => cut_off(&mut stream),
+            "/save-cut" => cut_off(&mut stream, ""),
+            "/save-cut-tag" => cut_off(&mut stream, "ETag: \"1\"\r\nAccept-Ranges: bytes\r\n"),
             "/save-cut-once" => cut_off_once(&mut stream),
             _ => reply(&mut stream, "200 OK", PAGE),
         });

@@ -4,12 +4,19 @@
 //! lost connection WebView2 then tries again by itself, gives up, and nobody is
 //! told. So the shell holds on to each download until it has ended, and hears
 //! why it failed too. Where a download goes stays with wry's own handler.
+//!
+//! WebView2 belongs to the thread that draws the window: it is made there, calls
+//! its handlers there, and everything here runs in one of those or in
+//! `with_webview`, which goes there too. Every object is counted, so one that is
+//! held here cannot go away. When the window closes, WebView2 lets go of the
+//! handler below. The downloads it holds go with it, and one that ends later
+//! finds none and does nothing. Nothing here keeps the window.
 
 use crate::app::AppState;
 use crate::downloads::{self, Cause};
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use tauri::{AppHandle, WebviewWindow};
 use url::Url;
@@ -26,25 +33,32 @@ struct Live {
     file: PathBuf,
 }
 
-/// All of this runs on the thread that draws the window, as WebView2 does.
-type Lives = Rc<RefCell<Vec<Live>>>;
+/// Owned by the handler of new downloads, and by nothing else. A handler that a
+/// download has must not own it, or the two would keep each other.
+type Lives = RefCell<Vec<Live>>;
 
 /// If this cannot be done, the end is heard from wry, as far as wry knows it.
 pub fn watch(window: &WebviewWindow, state: &AppState) -> tauri::Result<()> {
     let (handle, state) = (tauri::Manager::app_handle(window).clone(), state.clone());
     window.with_webview(move |view| {
-        let lives = Lives::default();
+        let lives = Rc::new(Lives::default());
         let for_events = state.clone();
         let starting = DownloadStartingEventHandler::create(Box::new(move |_, args| {
             args.map_or(Ok(()), |args| started(&handle, &for_events, &lives, &args))
         }));
-        // The controller is that of a window that is there, and WebView2 keeps
-        // the handler for as long as it needs it.
-        let added = unsafe {
-            let view = view.controller().CoreWebView2();
-            view.and_then(|view| view.cast::<ICoreWebView2_4>())
-                .and_then(|view| view.add_DownloadStarting(&starting, &mut 0))
-        };
+        // The type is named so that this does not build with another version of
+        // `webview2-com` than Tauri's.
+        let controller: ICoreWebView2Controller = view.controller();
+        // SAFETY: Tauri runs this on the window's thread, with the controller of
+        // a window that is there, and it is held until the end of this.
+        let view = unsafe { controller.CoreWebView2() };
+        let added = view.and_then(|view| {
+            let view = view.cast::<ICoreWebView2_4>()?;
+            // SAFETY: the same thread, and `view` is held here. WebView2 counts
+            // itself as an owner of the handler, so that lives as long as it is
+            // called. The token is written before this returns.
+            unsafe { view.add_DownloadStarting(&starting, &mut 0) }
+        });
         match added {
             Ok(()) => state.downloads.watched.store(true, Ordering::SeqCst),
             Err(e) => state.log(&format!("the end of a download may go unnoticed: {e}")),
@@ -57,34 +71,33 @@ pub fn watch(window: &WebviewWindow, state: &AppState) -> tauri::Result<()> {
 fn started(
     handle: &AppHandle,
     state: &AppState,
-    lives: &Lives,
+    lives: &Rc<Lives>,
     args: &ICoreWebView2DownloadStartingEventArgs,
 ) -> Result<()> {
     let mut cancelled = Default::default();
+    // SAFETY: WebView2 calls this on its thread, and `args` is good until it
+    // returns. `cancelled` is written before the call returns.
     unsafe { args.Cancel(&mut cancelled)? };
     if cancelled.as_bool() {
         return Ok(());
     }
+    // SAFETY: as above. What comes back is an owner of its own.
     let operation = unsafe { args.DownloadOperation()? };
+    // SAFETY: this thread, `operation` is held here, and `to` is `text`'s own.
     let url = text(|to| unsafe { operation.Uri(to) })?;
-    let mut file = PathBuf::from(text(|to| unsafe { args.ResultFilePath(to) })?);
+    // SAFETY: as for `Cancel`, and `to` is `text`'s own.
+    let file = text(|to| unsafe { args.ResultFilePath(to) })?;
+    let mut file = PathBuf::from(file);
 
     // WebView2 tries again: this is a new operation for the same file. The old
     // one never ends, but shows why it was interrupted.
     if reason(&operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
-        let mut lives = lives.borrow_mut();
-        let mut old = (0..lives.len()).filter(|at| {
-            lives[*at].url == url
-                && reason(&lives[*at].operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE
-        });
-        // With two of one address it may be either, so it gets a name of its own.
-        if let (Some(at), None) = (old.next(), old.next()) {
-            drop(old);
-            let first = lives.remove(at).file;
-            if state.downloads.goes_on(&first, &file) {
-                unsafe { args.SetResultFilePath(&HSTRING::from(first.as_path()))? };
-                file = first;
-            }
+        let first = interrupted(&mut lives.borrow_mut(), &url).map(|live| live.file);
+        if let Some(first) = first.filter(|first| state.downloads.goes_on(first, &file)) {
+            let path = HSTRING::from(first.as_path());
+            // SAFETY: as for `Cancel`. WebView2 copies the path.
+            unsafe { args.SetResultFilePath(&path)? };
+            file = first;
         }
     }
 
@@ -93,30 +106,46 @@ fn started(
         url: url.clone(),
         file,
     });
-    let (handle, state, lives) = (handle.clone(), state.clone(), Rc::clone(lives));
+    let (handle, state, lives) = (handle.clone(), state.clone(), Rc::downgrade(lives));
     let changed = StateChangedEventHandler::create(Box::new(move |operation, _| {
         operation.map_or(Ok(()), |o| ended(&handle, &state, &lives, &o, &url))
     }));
+    // SAFETY: this thread, and `operation` is held here and in `lives`. It counts
+    // itself as an owner of the handler, and lets go when it goes itself.
     unsafe { operation.add_StateChanged(&changed, &mut 0) }
+}
+
+/// Takes out the one download of `url` that was interrupted. With two it may be
+/// either, so the new one keeps a name of its own.
+fn interrupted(lives: &mut Vec<Live>, url: &str) -> Option<Live> {
+    let is = |live: &Live| {
+        live.url == url && reason(&live.operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE
+    };
+    let at = lives.iter().position(is)?;
+    let other = lives[at + 1..].iter().any(is);
+    (!other).then(|| lives.remove(at))
 }
 
 fn ended(
     handle: &AppHandle,
     state: &AppState,
-    lives: &Lives,
+    lives: &Weak<Lives>,
     operation: &Operation,
     url: &str,
 ) -> Result<()> {
     let mut now = Default::default();
+    // SAFETY: WebView2 calls this on its thread, and holds `operation` until it
+    // returns. `now` is written before the call returns.
     unsafe { operation.State(&mut now)? };
     if now == COREWEBVIEW2_DOWNLOAD_STATE_IN_PROGRESS {
         return Ok(());
     }
-    let live = {
+    // None once the window has gone.
+    let live = lives.upgrade().and_then(|lives| {
         let mut lives = lives.borrow_mut();
         let at = lives.iter().position(|live| live.operation == *operation);
         at.map(|at| lives.remove(at))
-    };
+    });
     if let (Some(live), Ok(url)) = (live, Url::parse(url)) {
         let success = now == COREWEBVIEW2_DOWNLOAD_STATE_COMPLETED;
         let cause = cause(reason(operation));
@@ -128,12 +157,15 @@ fn ended(
 fn text(get: impl FnOnce(*mut PWSTR) -> Result<()>) -> Result<String> {
     let mut text = PWSTR::null();
     get(&mut text)?;
-    // WebView2 gives the text away, and this frees it.
+    // WebView2 gives the text away. This copies and frees it, once, and takes a
+    // null for an empty one.
     Ok(take_pwstr(text))
 }
 
 fn reason(operation: &Operation) -> COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON {
     let mut reason = COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE;
+    // SAFETY: only called on WebView2's thread, by the two handlers above, and
+    // the caller holds `operation`. `reason` is written before this returns.
     let _ = unsafe { operation.InterruptReason(&mut reason) };
     reason
 }
