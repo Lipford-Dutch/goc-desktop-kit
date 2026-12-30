@@ -1,0 +1,395 @@
+"""Tests for scripts/: python3 -m unittest discover tests"""
+
+import base64
+import json
+import os
+import plistlib
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+import check_links  # noqa: E402
+import entitlements  # noqa: E402
+import publish  # noqa: E402
+
+SHA = "a" * 40
+
+
+class CheckLinks(unittest.TestCase):
+    def found(self, check, output, own=True, files=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in files:
+                (root / name).parent.mkdir(parents=True, exist_ok=True)
+                (root / name).write_text("")
+            names = {Path(f).name for f in files if not f.startswith("Windows/")}
+            with mock.patch.object(check_links, "output", lambda *c: "Mach-O" if c[0] == "file" else output), \
+                    mock.patch.dict(os.environ, SYSTEMROOT=str(root / "Windows")):
+                return list(check(root / "bin/server", root, names, own))
+
+    def test_linux(self):
+        loads = "  NEEDED   libc.so.6\n  NEEDED   libssl.so.3\n  RUNPATH   $ORIGIN/../lib:/home/runner/lib\n"
+        self.assertEqual(self.found(check_links.linux, loads), ["search path /home/runner/lib", "libssl.so.3"])
+        self.assertEqual(self.found(check_links.linux, loads, files=["lib/libssl.so.3"]), ["search path /home/runner/lib"])
+        # The window's program may use what the package depends on.
+        self.assertEqual(self.found(check_links.linux, "  NEEDED   libgtk-3.so.0\n", own=False), [])
+
+    def test_macos(self):
+        def loads(path):
+            return f"         name {path} (offset 24)\n"
+        for path in ["/usr/lib/libSystem.B.dylib", "@loader_path/../lib/a.dylib", "@rpath/a.dylib"]:
+            self.assertEqual(self.found(check_links.mac, loads(path), files=["lib/a.dylib"]), [], path)
+        for path in ["/opt/homebrew/lib/a.dylib", "@loader_path/../lib/b.dylib", "@rpath/b.dylib", "@loader_path/../../a.dylib"]:
+            self.assertEqual(self.found(check_links.mac, loads(path), files=["lib/a.dylib"]), [path])
+
+    def test_windows(self):
+        files = ["Windows/System32/KERNEL32.dll", "Windows/System32/VCRUNTIME140.dll", "bin/own.dll"]
+        loads = "".join(f"    DLL Name: {d}\n" for d in (
+            "KERNEL32.dll", "api-ms-win-crt-heap-l1-1-0.dll", "OWN.dll", "VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"))
+        # The Visual C++ runtime is on build machines, not on every computer.
+        self.assertEqual(
+            self.found(check_links.windows, loads, files=files), ["VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"])
+
+
+class Entitlements(unittest.TestCase):
+    JIT = "com.apple.security.cs.allow-jit"
+
+    def read(self, asked):
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(plistlib.dumps(asked))
+            f.flush()
+            return entitlements.read(Path(f.name).parent, Path(f.name).name)
+
+    def test_the_file_is_one_of_the_app_s_own(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "app"
+            (app / "desktop").mkdir(parents=True)
+            for file in (Path(tmp) / "outside.plist", app / "desktop/mac.plist"):
+                file.write_bytes(plistlib.dumps({self.JIT: True}))
+            (app / "link.plist").symlink_to("../outside.plist")
+            self.assertTrue(entitlements.read(app, "desktop/mac.plist"))
+            self.assertTrue(entitlements.read(app, "desktop/../desktop/mac.plist"))
+            for path in ("../outside.plist", "link.plist", str(Path(tmp) / "outside.plist")):
+                with self.assertRaises(SystemExit, msg=path):
+                    entitlements.read(app, path)
+
+    def test_only_what_the_kit_knows_is_signed_with(self):
+        self.assertEqual(plistlib.loads(base64.b64decode(self.read({self.JIT: True}))), {self.JIT: True})
+        for asked in [{}, [], {"com.apple.security.get-task-allow": True}, {self.JIT: False},
+                      {self.JIT: True, "com.apple.security.cs.allow-dyld-environment-variables": True}]:
+            with self.assertRaises(SystemExit, msg=asked):
+                self.read(asked)
+
+    def check(self, want, programs, library):
+        """An app with one program and one library that have these."""
+        with tempfile.TemporaryDirectory() as app:
+            for name in ("program", "library"):
+                (Path(app) / name).write_text("")
+
+            def output(tool, *args):
+                program = args[-1].endswith("program")
+                if tool == "file":
+                    return b"Mach-O 64-bit " + (b"executable" if program else b"dynamically linked shared library")
+                have = programs if program else library
+                return plistlib.dumps(have) if have else b""
+
+            env = {"ENTITLEMENTS": self.read(want) if want else ""}
+            with mock.patch.object(entitlements, "output", output), mock.patch.dict(os.environ, env):
+                entitlements.check(app)
+
+    def test_every_program_has_them_and_no_library(self):
+        jit = {self.JIT: True}
+        self.check(jit, jit, {})
+        self.check({}, {}, {})
+        for case in [(jit, {}, {}), ({}, jit, {}), (jit, jit, jit)]:
+            with self.assertRaises(SystemExit, msg=case):
+                self.check(*case)
+
+
+class Compare(unittest.TestCase):
+    """The workflow's Compare step, with the environment it really gets."""
+
+    # Stand-ins for the tools of each system: an installer with one file in it.
+    TOOLS = {
+        "gh": """while [ $# -gt 0 ]; do case "$1" in --dir) d="$2";; --pattern) p="$2";; esac; shift; done
+printf '#!/bin/sh\\nmkdir -p squashfs-root/usr && echo old > squashfs-root/usr/old\\n' > "$d/$p" """,
+        "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr" && echo old > "$3/usr/old"; else echo "Package: app"; fi',
+        "hdiutil": """[ "$1" = attach ] || exit 0
+while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
+mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s /Applications "$m/Applications" """,
+        "plutil": "echo plist",
+        "file": "echo Mach-O 64-bit executable",
+        "codesign": "echo '<key>com.apple.security.cs.allow-jit</key>' >&2",
+        "cygpath": 'echo "$2"',
+        "pwsh": 'mkdir -p "$TARGET" && echo old > "$TARGET/old" && echo signature',
+    }
+
+    def step(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text()
+        step = workflow.split("      - name: Compare with ")[1].split("\n      - ")[0]
+        names = re.findall(r"^          (\w+): ", step.split("        env:\n")[1], re.M)
+        return names, re.search(r"^        run: (.*)$", step, re.M).group(1)
+
+    def tools(self, folder, system):
+        folder.mkdir()
+        for name, script in {**self.TOOLS, "uname": f"echo {system}"}.items():
+            (folder / name).write_text(f"#!/bin/bash\n{script}\n")
+            (folder / name).chmod(0o755)
+        return {"PATH": f"{folder}:{os.environ['PATH']}"}
+
+    def compare(self, platform, kinds):
+        names, run = self.step()
+        given = {"GH_TOKEN": "x", "COMPARE_WITH": "v1.2.3", "PREFIX": "App", "PLATFORM": platform}
+        self.assertLessEqual(set(names), set(given), "the test does not know what the step gets")
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "scripts").symlink_to(SCRIPTS)
+            system = {"macos": "Darwin", "windows": "MINGW64_NT", "linux": "Linux"}[platform]
+            tools = self.tools(tmp / "tools", system)
+            (tmp / "described").mkdir()
+            for kind in kinds:
+                (tmp / f"described/{kind}.txt").write_text("new\n")
+            env = {name: given[name] for name in names} | tools | {
+                "GITHUB_REPOSITORY": "o/r",
+                "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+            }
+            done = subprocess.run(run, shell=True, cwd=tmp, env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return (tmp / "summary").read_text()
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+    def test_it_describes_an_older_release_on_every_system(self):
+        for platform, kinds in {"linux": ["deb", "appimage"], "macos": ["dmg"], "windows": ["windows"]}.items():
+            with self.subTest(platform):
+                summary = self.compare(platform, kinds)
+                for kind in kinds:
+                    self.assertIn(f"### {kind}.txt: v1.2.3 (-) and this build (+)", summary)
+                self.assertIn("+new", summary)
+                self.assertRegex(summary, r"(?m)^-.*old$")
+                # What an older release was allowed is shown, not refused.
+                self.assertEqual("allow-jit" in summary, platform == "macos")
+
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+    def test_a_check_that_stops_half_way_fails(self):
+        """The bash of macOS says 0 then; CI runs this with it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env = self.tools(tmp / "tools", "Darwin") | {"SIGNED": "false"}  # And no VERSION.
+            (tmp / "dist").mkdir()
+            (tmp / "dist/App.dmg").write_text("")
+            done = subprocess.run(
+                ["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertIn("VERSION: unbound variable", done.stderr)
+            self.assertNotEqual(done.returncode, 0)
+
+
+class ResolveRelease(unittest.TestCase):
+    def resolve(self, **env):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            # A stand-in for gh: it knows one tag.
+            (tmp / "gh").write_text(
+                "#!/bin/sh\ncase \"$2\" in */commits/tags/v1.2.3) echo " + SHA + ";; *) exit 1;; esac\n"
+            )
+            (tmp / "gh").chmod(0o755)
+            base = {
+                "PATH": f"{tmp}:{os.environ['PATH']}",
+                "GITHUB_OUTPUT": str(tmp / "out"),
+                "GITHUB_REPOSITORY": "o/r",
+                "GITHUB_EVENT_NAME": "workflow_dispatch",
+                "GITHUB_REF": "refs/heads/main",
+                "GITHUB_REF_TYPE": "branch",
+                "GITHUB_REF_NAME": "main",
+                "GITHUB_SHA": "b" * 40,
+                "DEFAULT_BRANCH": "main",
+                "INPUT_TAG": "",
+                "HAS_APPLE": "true",
+                "HAS_AZURE": "true",
+            }
+            run = subprocess.run(
+                ["bash", SCRIPTS / "resolve-release.sh"],
+                env=base | env, capture_output=True, text=True, check=False,
+            )
+            if run.returncode:
+                return None
+            return dict(l.split("=", 1) for l in (tmp / "out").read_text().splitlines())
+
+    def test_a_named_tag_is_what_gets_built_not_the_branch(self):
+        out = self.resolve(INPUT_TAG="v1.2.3")
+        self.assertEqual(out, {"sha": SHA, "tag": "v1.2.3", "label": "v1.2.3", "signed": "true"})
+
+    def test_a_pushed_tag_is_built(self):
+        out = self.resolve(
+            GITHUB_EVENT_NAME="push", GITHUB_REF="refs/tags/v1.2.3",
+            GITHUB_REF_TYPE="tag", GITHUB_REF_NAME="v1.2.3",
+        )
+        self.assertEqual((out["sha"], out["tag"]), (SHA, "v1.2.3"))
+
+    def test_no_tag_is_a_dry_run_from_any_branch(self):
+        out = self.resolve(GITHUB_REF="refs/heads/topic", HAS_APPLE="false")
+        self.assertEqual(
+            out, {"sha": "b" * 40, "tag": "", "label": "dev-bbbbbbb", "signed": "false"}
+        )
+
+    def test_refusals(self):
+        for env in (
+            {"INPUT_TAG": "v9.9.9"},  # No such tag.
+            {"INPUT_TAG": "v1.2.3", "GITHUB_REF": "refs/heads/topic"},
+            {"INPUT_TAG": "v1.2.3", "HAS_AZURE": "false"},
+            {"INPUT_TAG": "v1.2.3", "HAS_APPLE": "false"},
+            {"INPUT_TAG": "main"},
+            {"INPUT_TAG": "v1.2.3;id"},
+            {"INPUT_TAG": "v1.2.3\nsha=evil"},
+            {"INPUT_TAG": "../tags/v1.2.3"},
+            {"INPUT_TAG": " "},
+            {"GITHUB_EVENT_NAME": "push"},  # A branch.
+        ):
+            with self.subTest(env):
+                self.assertIsNone(self.resolve(**env))
+
+
+class CheckVersion(unittest.TestCase):
+    def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App"):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            (tmp / "tauri.conf.json").write_text(json.dumps({"productName": "App", "version": conf}))
+            (tmp / "Cargo.toml").write_text(f'[package]\nname = "app-desktop"\nversion = "{cargo}"\n')
+            (tmp / "Cargo.lock").write_text(
+                f'[[package]]\nname = "app-desktop"\nversion = "{lock}"\n'
+                '[[package]]\nname = "tauri"\nversion = "2.0.0"\nsource = "registry"\n'
+            )
+            run = subprocess.run(
+                [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag],
+                capture_output=True, text=True, check=False,
+            )
+            return run.stdout.strip() if run.returncode == 0 else None
+
+    def test_the_version_is_one_and_the_tag_s(self):
+        self.assertEqual(self.check(), "version=1.2.3")
+        self.assertEqual(self.check(tag="v1.2.3"), "version=1.2.3")
+        for wrong in (
+            {"tag": "v1.2.4"}, {"conf": "1.2.4"}, {"cargo": "1.2.4"}, {"lock": "1.2.4"},
+            {"product": "Other"}, {"conf": "1.2", "cargo": "1.2", "lock": "1.2"},
+        ):
+            with self.subTest(wrong):
+                self.assertIsNone(self.check(**wrong))
+
+
+class Plan(unittest.TestCase):
+    wanted = {"a.dmg": "11", "b.exe": "22"}
+
+    @staticmethod
+    def asset(name, digest, state="uploaded", id=7):
+        return {"id": id, "name": name, "digest": f"sha256:{digest}", "state": state}
+
+    def test_a_published_file_is_never_replaced_and_nothing_else_is_uploaded(self):
+        with self.assertRaisesRegex(publish.Refused, "b.exe"):
+            publish.plan([self.asset("b.exe", "99")], self.wanted, True)
+        # GitHub gives no digest for old files: they count as different.
+        with self.assertRaises(publish.Refused):
+            publish.plan([{"id": 1, "name": "a.dmg", "state": "uploaded"}], self.wanted, True)
+
+    def test_a_run_again_skips_what_is_there(self):
+        have = [self.asset("a.dmg", "11"), self.asset("other.tar.gz", "33")]
+        self.assertEqual(publish.plan(have, self.wanted, True), (["b.exe"], []))
+        have.append(self.asset("b.exe", "22"))
+        self.assertEqual(publish.plan(have, self.wanted, True), ([], []))
+
+    def test_a_draft_s_file_and_a_broken_upload_are_replaced(self):
+        have = [self.asset("b.exe", "99")]
+        self.assertEqual(publish.plan(have, self.wanted, False), (["a.dmg", "b.exe"], [7]))
+        have = [self.asset("b.exe", "99", state="starter")]
+        self.assertEqual(publish.plan(have, self.wanted, True), (["a.dmg", "b.exe"], [7]))
+
+
+class Publish(unittest.TestCase):
+    """main() against a stand-in for GitHub."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.folder = Path(tmp.name)
+        self.names = publish.expected_names("App", "v1.2.3")
+        for name in self.names:
+            (self.folder / name).write_text(name)
+        self.calls, self.releases, self.tag_sha, self.runs = [], [], SHA, []
+        self.env = {
+            "GITHUB_REPOSITORY": "o/r", "TAG": "v1.2.3", "SHA": SHA, "PRODUCT": "App",
+            "PREFIX": "App", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml",
+        }
+
+    def gh(self, *args):
+        self.calls.append(args)
+        line = " ".join(args)
+        if "/commits/tags/" in line:
+            return json.dumps({"sha": self.tag_sha})
+        if "/actions/workflows/" in line:
+            return json.dumps({"workflow_runs": self.runs})
+        if "releases?per_page" in line:
+            return json.dumps([self.releases])
+        if args[:2] == ("release", "create"):
+            self.releases.append({"tag_name": "v1.2.3", "draft": True, "assets": []})
+        return ""
+
+    def publish(self, sleep=None):
+        with mock.patch.object(publish, "gh", self.gh), mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(publish.time, "sleep", sleep or mock.Mock()):
+            publish.main(self.folder)
+
+    def did(self, *start):
+        return [c for c in self.calls if c[: len(start)] == start]
+
+    def test_a_new_release_is_a_draft_until_all_files_are_there(self):
+        self.publish()
+        steps = [c[1] for c in self.did("release")]
+        self.assertEqual(steps, ["create", "upload", "edit"])
+        self.assertIn("--draft", self.did("release", "create")[0])
+        uploaded = self.did("release", "upload")[0]
+        self.assertEqual(sum(a.startswith(str(self.folder)) for a in uploaded), 5)
+        self.assertNotIn("--clobber", uploaded)
+
+    def test_a_published_file_stops_everything(self):
+        self.releases = [{"tag_name": "v1.2.3", "draft": False, "assets": [
+            {"id": 1, "name": self.names[0], "state": "uploaded", "digest": "sha256:00"}]}]
+        with self.assertRaises(publish.Refused):
+            self.publish()
+        self.assertEqual(self.did("release") + self.did("api", "--method"), [])
+
+    def test_a_moved_tag_or_an_unexpected_file_stops_everything(self):
+        self.tag_sha = "c" * 40
+        with self.assertRaises(publish.Refused):
+            self.publish()
+        self.tag_sha = SHA
+        (self.folder / "extra.exe").write_text("")
+        with self.assertRaises(publish.Refused):
+            self.publish()
+        self.assertEqual(self.did("release"), [])
+
+    def test_waiting_ends_when_it_is_published_or_has_failed(self):
+        self.env["WAIT"] = "true"
+
+        def published(_):
+            self.releases = [{"tag_name": "v1.2.3", "draft": False, "assets": []}]
+
+        self.publish(sleep=published)
+        self.assertEqual([c[1] for c in self.did("release")], ["upload"])
+        self.releases, self.calls = [], []
+        (self.folder / "App-v1.2.3-desktop-checksums.txt").unlink()
+        self.runs = [{"status": "completed", "conclusion": "failure"}]
+        with self.assertRaisesRegex(publish.Refused, "failed"):
+            self.publish()
+        self.assertEqual(self.did("release"), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

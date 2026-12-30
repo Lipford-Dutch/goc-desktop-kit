@@ -1,0 +1,38 @@
+/* The colours an app sets in its own theme CSS, which is added after these.
+   Light by default, dark with the system. */
+:root {
+  --surface-canvas: #f4f6f8;
+  --surface-raised: #ffffff;
+  --surface-subtle: #edf0f3;
+  --line: #d8dde3;
+  --line-strong: #7d8690;
+  --ink: #14181c;
+  --ink-muted: #525b66;
+  --brand: #3b4a5a;
+  --brand-hover: #2b3743;
+  --on-brand: #ffffff;
+  --brand-tint: #e3e8ed;
+  --danger: #b42318;
+  --danger-tint: #fde6e4;
+  --focus: #3b4a5a;
+  --shadow: 0 1px 2px rgba(20, 24, 28, 0.04), 0 8px 24px rgba(20, 24, 28, 0.05);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface-canvas: #0f1113;
+    --surface-raised: #171a1d;
+    --surface-subtle: #1e2226;
+    --line: #2b3137;
+    --line-strong: #6c757f;
+    --ink: #edf0f2;
+    --ink-muted: #9ba4ae;
+    --brand: #b7c4d1;
+    --brand-hover: #d0d9e2;
+    --on-brand: #14181c;
+    --brand-tint: #2a333c;
+    --danger: #f97066;
+    --danger-tint: #3b1d1a;
+    --focus: #b7c4d1;
+    --shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
+  }
+}

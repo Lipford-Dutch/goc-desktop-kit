@@ -1,0 +1,5 @@
+[workspace]
+members = ["crates/goc-desktop"]
+# The example stands alone, with its own Cargo.lock, as a real app does.
+exclude = ["example"]
+resolver = "2"

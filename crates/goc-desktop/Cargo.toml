@@ -1,0 +1,36 @@
+[package]
+name = "goc-desktop"
+version = "0.1.0"
+description = "The desktop shell shared by the Lipford-Dutch apps"
+authors = ["Lipford-Dutch"]
+license = "MIT"
+edition = "2021"
+publish = false
+# Tauri finds a plugin's permissions by its links key.
+links = "goc-desktop"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+rand = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+# One running copy of an app: a second launch shows the first one's window.
+tauri-plugin-single-instance = "2"
+url = "2"
+
+# SIGTERM, SIGINT and SIGHUP quit the way the Quit menu does.
+# libc leaves a server its lock.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+
+# The same lock, and stopping all that a server started. Tauri has it already.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+  "Win32_Foundation",
+  "Win32_Security",
+  "Win32_System_JobObjects",
+] }

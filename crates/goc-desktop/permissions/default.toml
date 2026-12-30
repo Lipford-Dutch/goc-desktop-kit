@@ -1,0 +1,14 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = "Everything the bundled launcher page needs. Grant it to local pages only, never to a remote one."
+permissions = [
+  "allow-get-state",
+  "allow-connect",
+  "allow-retry",
+  "allow-add-server",
+  "allow-update-server",
+  "allow-remove-server",
+  "allow-open-switcher",
+  "allow-return-to-active",
+]

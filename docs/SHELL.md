@@ -1,0 +1,87 @@
+# The shell crate
+
+`crates/goc-desktop` is everything about a desktop app that is not about one
+app. `example/` is the smallest app that uses it.
+
+## What an app has
+
+- `Cargo.toml`: `goc-desktop = { git = "https://github.com/Lipford-Dutch/goc-desktop-kit", tag = "v0.1.0" }`.
+  `Cargo.lock` holds the commit, and builds use `--locked`.
+- `src/main.rs`: a `Shell` (name, logo, colours, wording, http policy, which
+  links reach the browser, port file, log file) and a `LocalServer` (the command
+  that starts its server, how to tell it is ready, how to stop it).
+- `tauri.conf.json`: its own identifier, product name, icons and window. The
+  window is labelled `main` with `"create": false`; `withGlobalTauri` is true;
+  there is no `frontendDist`, because the page is in the crate.
+- `capabilities/default.json`: `core:default` and `goc-desktop:default`, local
+  only. An entry under `remote` would let a server's pages use the shell.
+
+`StartContext::resources` finds the server where the installer put it, also when
+a Mac opens the app through a symlink. A build copies the same files next to the
+program it makes, so there is nowhere else to look.
+
+A server is asked to stop in one of three ways, and killed if it has not stopped
+in the time the app gives:
+
+| `StopMethod` | How | If it cannot be asked |
+|---|---|---|
+| `Terminate` | SIGTERM | On Windows, always: ended at once |
+| `CloseInput` | Its standard input closes | Cannot happen |
+| `Request` | A GET on 127.0.0.1, at a port and with a secret made for this start | Killed at once |
+
+A server with work to hand back on Windows needs one of the last two. Puma's
+control server is a `Request` with the path `/stop?token=`.
+
+Plugins and commands only one app has go in through `Shell::extend`.
+
+### What a server must not do
+
+The shell knows that a server is alive by a file the server inherits, and ends
+what it leaves behind through its process group.
+
+- **It must not close files it does not know**, and so must not restart itself:
+  Puma's restart closes them all. A Rails app loads Puma's `tmp_restart` plugin
+  only outside the desktop app.
+- **A program meant to outlive it**, such as a browser, should not get its files,
+  and on macOS and Linux needs a session of its own.
+- **What Erlang or Elixir starts, through a port or `os:cmd`,** gets neither the
+  file nor the group. Most such programs end when their input closes. The app
+  itself must end any that does not, above all one that writes to its data.
+
+## What the shell does
+
+- **Addresses.** A saved server is an `https://` origin written plainly, or
+  `http://` where the app's policy allows it: always `localhost`, `127.0.0.1`
+  and `[::1]`, and private networks if the app says so. One an older version
+  accepted and this one refuses is listed, to edit or remove, and never opened.
+- **The window** shows the launcher and the server in use, nothing else. A link
+  that asks for a new window opens in the browser if it is a web address on
+  another site. So do an ordinary link and a redirect, such as one to sign in at
+  Google, unless the app sets `OutsideLinks::NewWindow`; then they do nothing.
+  Whatever the app says, the window never goes there. Opening the browser
+  happens only while the window is in front, at most once in 2 seconds and 5
+  times a minute. Downloads come only from the server in use.
+- **The bundled server** gets the port it had last time, is asked to stop when
+  the app quits or moves to a remote server, and is killed if it does not. If it
+  stops by itself the window says so, and Retry goes back to the page that was
+  open. What the server started and left running is ended after it, however it
+  ended: asked with SIGTERM, then killed after 5 seconds. Windows cannot ask, so
+  there it gets the 5 seconds to end by itself.
+- **One server on the data.** The server is started with one more open file,
+  `local-server.lock` in the data folder, that is locked for as long as the
+  server or anything it started has it open. While it is, no other is started. A
+  server a crash left is stopped at the next start if it is shown to be the same
+  process, by when it started. If the app died in the moment before it could
+  note that down, or if only something the server started is left, the window
+  says what still runs and on which port, and nothing is touched. If the command
+  is a script that becomes another program, `Launch::program` says what a person
+  will find in the list of processes. On a file system without
+  file locks, as some network folders are, the local workspace does not start
+  and the window says which file could not be locked.
+- **One copy** runs at a time; a second launch shows the first one's window. If
+  the first is quitting, it starts again when it is done. Should two run after
+  all, `app.lock` in the data folder lets only one use the local workspace.
+- **Files.** `server-profiles.json` keeps its format and any field the shell
+  does not know. It is saved in one step before a change takes effect. A
+  damaged file is copied to `server-profiles.json.bad`; one that cannot be read
+  is never written over.

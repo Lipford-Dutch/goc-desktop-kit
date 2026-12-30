@@ -1,0 +1,114 @@
+//! The example app's server: a few pages on 127.0.0.1, with nothing but the
+//! standard library. `stage.sh` compiles it into the app's resources.
+//!
+//! goc-example-server <port> <data folder>
+//!
+//! It stops when 127.0.0.1 at the port in GOC_EXAMPLE_CONTROL is asked for
+//! `/stop?token=` and the token there ("<port> <token>"), or without that
+//! when its input closes.
+//!
+//! `/job/start` begins a job that never ends by itself. Asked to stop, the
+//! server hands it back; the next start finishes it. A server that is killed
+//! hands nothing back, and `/job` then says "lost".
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+
+const PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><title>Example server</title></head>\
+<body style=\"font-family: system-ui; margin: 3rem\"><h1>It works</h1>\
+<p>This page comes from the server inside the app.</p>\
+<p><a id=\"out\" href=\"https://example.com/\" target=\"_blank\">An outside link</a></p></body></html>";
+
+struct Job(PathBuf);
+
+impl Job {
+    fn state(&self) -> String {
+        std::fs::read_to_string(&self.0).unwrap_or_else(|_| "none".into())
+    }
+
+    /// Moves the job on, if it is where that begins.
+    fn step(&self, from: &str, to: &str) {
+        if self.state() == from {
+            std::fs::write(&self.0, to).expect("cannot save the job");
+        }
+    }
+}
+
+fn stop(job: &Job) -> ! {
+    job.step("running", "handed back");
+    println!("stopping");
+    // For the smoke test: take a while over it.
+    if job.0.with_file_name("slow").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    }
+    std::process::exit(0);
+}
+
+fn listen(port: &str) -> TcpListener {
+    TcpListener::bind(format!("127.0.0.1:{port}")).expect("cannot listen")
+}
+
+fn request(stream: &mut TcpStream) -> String {
+    let mut request = [0u8; 2048];
+    let n = stream.read(&mut request).unwrap_or(0);
+    let request = String::from_utf8_lossy(&request[..n]).into_owned();
+    request.split(' ').nth(1).unwrap_or_default().into()
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let (Some(port), Some(data)) = (args.next(), args.next()) else {
+        panic!("usage: goc-example-server <port> <data folder>");
+    };
+    let job = || Job(PathBuf::from(&data).join("job"));
+    job().step("running", "lost");
+    job().step("handed back", "done");
+    let listener = listen(&port);
+    println!("listening on {port}");
+
+    let stopper = job();
+    match std::env::var("GOC_EXAMPLE_CONTROL") {
+        Ok(control) => {
+            let (port, token) = control.split_once(' ').expect("<port> <token>");
+            let (control, path) = (listen(port), format!("/stop?token={token}"));
+            std::thread::spawn(move || {
+                for mut stream in control.incoming().flatten() {
+                    if request(&mut stream) == path {
+                        reply(&mut stream, "200 OK", "stopping");
+                        stop(&stopper);
+                    }
+                    reply(&mut stream, "403 Forbidden", "no");
+                }
+            });
+        }
+        Err(_) => {
+            std::thread::spawn(move || {
+                let _ = std::io::stdin().read_to_end(&mut Vec::new());
+                stop(&stopper);
+            });
+        }
+    }
+
+    for mut stream in listener.incoming().flatten() {
+        let job = job();
+        std::thread::spawn(move || match request(&mut stream).as_str() {
+            // For the smoke test: end as a crash would.
+            "/crash" => std::process::exit(9),
+            "/job/start" => {
+                std::fs::write(&job.0, "running").expect("cannot save the job");
+                reply(&mut stream, "200 OK", "running");
+            }
+            "/job" => reply(&mut stream, "200 OK", &job.state()),
+            _ => reply(&mut stream, "200 OK", PAGE),
+        });
+    }
+}

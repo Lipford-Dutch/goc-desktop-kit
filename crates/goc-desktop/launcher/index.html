@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="color-scheme" content="light dark" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost" />
+  <title>{{name}}</title>
+  <link rel="stylesheet" href="/theme.css" />
+  <link rel="stylesheet" href="/launcher.css" />
+</head>
+<body>
+  <main id="panel" class="panel">
+    <div class="head">
+      {{logo}}
+      <button id="btn-return" class="quiet small hidden" type="button">Back to workspace</button>
+    </div>
+
+    <!-- Starting or connecting -->
+    <section id="view-connecting" aria-live="polite">
+      <p id="connecting-target" class="target">Local workspace</p>
+      <div class="status-row">
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="status">Starting {{name}}…</span>
+      </div>
+      <div class="actions">
+        <button id="btn-switcher-from-connecting" class="quiet" type="button">Switch server…</button>
+      </div>
+      <p class="hint meta">Press <kbd>Ctrl</kbd> <kbd>Shift</kbd> <kbd>S</kbd> (<kbd>Cmd</kbd> on a Mac) to switch servers at any time.</p>
+    </section>
+
+    <!-- Could not start or reach the server, or it stopped -->
+    <section id="view-error" class="hidden">
+      <p id="error-target" class="target">Local workspace</p>
+      <h1 id="error-heading">Could not open {{name}}</h1>
+      <div id="error" class="error-box" role="alert"></div>
+      <div class="actions">
+        <button id="btn-retry" class="primary" type="button">Retry</button>
+        <button id="btn-switcher-from-error" type="button">Switch server…</button>
+        <button id="btn-use-local" class="hidden" type="button">Use local workspace</button>
+      </div>
+    </section>
+
+    <!-- Switcher -->
+    <section id="view-switcher" class="hidden">
+      <h1>Servers</h1>
+      <p class="lede">{{intro}}</p>
+      <p id="notice" class="notice hidden" role="status"></p>
+
+      <ul id="profiles" class="profiles"></ul>
+      <p id="list-error" class="form-error hidden" role="alert"></p>
+
+      <div id="add-row" class="actions">
+        <button id="btn-add" type="button">Add a server</button>
+      </div>
+
+      <form id="remote-form" class="hidden" novalidate>
+        <p id="form-title" class="form-title">Add a server</p>
+        <div class="field">
+          <label for="input-url">Server address</label>
+          <input id="input-url" type="url" placeholder="{{example_url}}" autocomplete="off" autocapitalize="off" spellcheck="false" required />
+        </div>
+        <div class="field">
+          <label for="input-name">Name (optional)</label>
+          <input id="input-name" type="text" placeholder="{{example_name}}" autocomplete="off" />
+        </div>
+        <div id="http-warning" class="http-warning hidden" role="status">
+          <p>This address is not encrypted: anyone on the network can read what you send, passwords included. Use it only on a private network you trust, or over Tailscale.</p>
+          <label><input id="input-http-ok" type="checkbox" /> <span>I understand this connection is not encrypted.</span></label>
+        </div>
+        <p id="form-error" class="form-error hidden" role="alert"></p>
+        <div class="actions">
+          <button id="btn-form-submit" class="primary" type="submit">Save and connect</button>
+          <button id="btn-form-save" type="button">Save</button>
+          <button id="btn-form-cancel" class="quiet" type="button">Cancel</button>
+        </div>
+      </form>
+
+      <p class="footnote meta">Enter the address only, starting with https:// (<span id="http-hosts">http:// works for localhost, 127.0.0.1 and [::1]</span>). The app never stores passwords: sign in on the server's own page.</p>
+    </section>
+  </main>
+
+  <script id="copy" type="application/json">{{copy}}</script>
+  <script src="/launcher.js"></script>
+</body>
+</html>

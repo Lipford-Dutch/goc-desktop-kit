@@ -1,0 +1,15 @@
+:root {
+  --brand: #a34400;
+  --brand-hover: #843700;
+  --brand-tint: #fbe9dd;
+  --focus: #a34400;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --brand: #ff8a3d;
+    --brand-hover: #ffa366;
+    --on-brand: #2b1200;
+    --brand-tint: #43210c;
+    --focus: #ff8a3d;
+  }
+}
