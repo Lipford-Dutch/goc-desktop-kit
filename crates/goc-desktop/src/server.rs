@@ -1183,6 +1183,21 @@ mod tests {
             assert!(server.wait(LONG));
         }
 
+        /// Fails if `pid` still runs. One that has ended keeps its number until
+        /// its parent has taken note, which for an orphan is the system: it
+        /// still answers a signal then, but its state is Z.
+        fn assert_ended(pid: &str) {
+            let ps = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+            assert!(
+                state.is_empty() || state.starts_with('Z'),
+                "{pid} is still running, in state {state}"
+            );
+        }
+
         #[test]
         fn a_server_that_will_not_stop_is_killed_with_what_it_started() {
             let dir = TempDir::new();
@@ -1194,7 +1209,7 @@ mod tests {
             );
             wait_for(&dir, "up");
             assert_eq!(server.stop(), "it did not stop in time, so it was killed");
-            assert!(!signal("0", &child(&dir)), "its child is still running");
+            assert_ended(&child(&dir));
         }
 
         #[test]
@@ -1209,7 +1224,7 @@ mod tests {
             let server = start(&dir, &script, method);
             let left = child(&dir);
             assert_eq!(server.stop(), "it stopped");
-            assert!(!signal("0", &left));
+            assert_ended(&left);
 
             // The next run does.
             let dir = TempDir::new();
@@ -1218,7 +1233,7 @@ mod tests {
             life.record(&server);
             let left = child(&dir);
             life.stop_leftover(method).unwrap();
-            assert!(!signal("0", &left));
+            assert_ended(&left);
 
             // It ends by itself, and its child will not go when asked.
             let dir = TempDir::new();
@@ -1230,7 +1245,7 @@ mod tests {
             assert!(server.wait(LONG));
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
-            assert!(!signal("0", &left));
+            assert_ended(&left);
         }
 
         #[test]
