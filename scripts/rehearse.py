@@ -49,20 +49,31 @@ def resolve(repo, tag, pushed):
         return dict(line.split("=", 1) for line in out.read_text().splitlines())["sha"]
 
 
+def only_reads(args):
+    """Whether this is one of the forms in which publish.py asks. Any other may
+    write: `gh api` does so with -X, and with -f, -F and --input too."""
+    if args[0] != "api":
+        return False
+    rest = [a for a in args[1:] if a not in ("--paginate", "--slurp")]
+    return len(rest) == 1 and rest[0].startswith("repos/")
+
+
 def changes(repo, tag, sha, prefix, workflow):
     """What publish.py would change, with everything it reads read from GitHub."""
     done, real = [], publish.gh
 
     def gh(*args):
-        if args[0] == "api" and "--method" not in args:
+        if only_reads(args):
             return real(*args)
         done.append(args)
         return ""
 
     env = {"GITHUB_REPOSITORY": repo, "TAG": tag, "SHA": sha, "PRODUCT": prefix, "PREFIX": prefix,
            "WAIT": "true", "RELEASE_WORKFLOW": workflow}
+    # The release is out, so there is nothing to wait for.
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(publish, "gh", gh), \
-            mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
+            mock.patch.object(publish, "WAIT_MINUTES", 0), mock.patch.dict(os.environ, env), \
+            contextlib.redirect_stdout(io.StringIO()):
         # What it prints is left out: it would say that it uploaded.
         for name in publish.expected_names(prefix, tag):
             (Path(tmp) / name).write_text(name)
@@ -79,17 +90,20 @@ def named(repo, tag):
 
 
 def newest(repo):
-    """The tag of the newest release that is out, or None."""
+    """The tag of the newest release that is out, or None and why there is none."""
     releases = json.loads(publish.gh("api", f"repos/{repo}/releases?per_page=100"))
     tags = [r["tag_name"] for r in releases if not r["draft"]]
-    return next((t for t in tags if re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", t)), None)
+    for tag in tags:
+        if re.fullmatch(r"v\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", tag):
+            return tag, ""
+    return None, "no release with a tag like v1.2.3 among its newest 100" if tags else "no release yet"
 
 
 def main():
     repo, workflow = os.environ["GITHUB_REPOSITORY"], os.environ["RELEASE_WORKFLOW"]
-    tag = newest(repo)
+    tag, why = newest(repo)
     if tag is None:
-        print(f"::notice::Skipped: {repo} has no release yet, so there is none to rehearse publishing with.")
+        print(f"::notice::Skipped: {repo} has {why}, so there is none to rehearse publishing with.")
         return
     sha = named(repo, tag)
     for pushed in (True, False):

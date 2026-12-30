@@ -338,8 +338,18 @@ class Rehearse(unittest.TestCase):
     def test_an_app_without_a_release_is_told(self):
         draft = {"tag_name": "v2.0.0", "draft": True, "assets": []}
         other = {"tag_name": "nightly", "draft": False, "assets": []}
-        for releases in ([], [draft], [draft, other]):
-            self.assertIn("::notice::Skipped: o/r has no release yet", self.main(releases))
+        for releases in ([], [draft]):
+            self.assertIn("::notice::Skipped: o/r has no release yet,", self.main(releases))
+        self.assertIn("has no release with a tag like v1.2.3 among its newest 100,", self.main([draft, other]))
+
+    def test_only_what_is_known_to_read_is_done(self):
+        path = "repos/o/r/releases?per_page=100"
+        for args in [("api", path), ("api", "--paginate", "--slurp", path)]:
+            self.assertTrue(rehearse.only_reads(args), args)
+        for args in [("api", "--method", "DELETE", path), ("api", "-X", "POST", path), ("api", "-XPOST", path),
+                     ("api", path, "-f", "a=b"), ("api", "-Fa=b", path), ("api", path, "--input", "x"),
+                     ("api", "graphql"), ("api",), ("release", "upload", "v1.2.3")]:
+            self.assertFalse(rehearse.only_reads(args), args)
 
     def test_the_newest_one_is_only_read(self):
         releases = [{"tag_name": t, "draft": False, "assets": []} for t in ("v1.10.0", "v1.9.0")]
