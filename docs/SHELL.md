@@ -7,6 +7,8 @@ app. `example/` is the smallest app that uses it.
 
 - `Cargo.toml`: `goc-desktop = { git = "https://github.com/Lipford-Dutch/goc-desktop-kit", tag = "v0.1.0" }`.
   `Cargo.lock` holds the commit, and builds use `--locked`.
+- `rust-toolchain.toml`: Rust 1.100 or later. The crate does not build for
+  Windows with an older one.
 - `src/main.rs`: a `Shell` (name, logo, colours, wording, http policy, which
   links reach the browser, port file, log file) and a `LocalServer` (the command
   that starts its server, what has to be done before it, how to tell it is
@@ -41,6 +43,8 @@ An app whose server needs something done first, such as `db:prepare` or an Ecto
 migration, returns it from `LocalServer::prepare`: a command that ends by itself
 and how long it may take. At every start of the server the shell runs it to its
 end, and only then asks for `launch`, which can look at what it made.
+`launch` may get another port and control than `prepare` did, so the step must
+not write either down for the server.
 
 - It has its own time limit. The server's 60 seconds begin after it.
 - It has the lock, the log and the process group of a server. Quitting, or
@@ -60,8 +64,16 @@ what it leaves behind through its process group.
 
 - **It must not close files it does not know**, and so must not restart itself:
   Puma's restart closes them all. A Rails app loads Puma's `tmp_restart` plugin
-  only outside the desktop app. If `config/puma.rb` loads it on a line of its
-  own with no condition, the shell writes a warning in the log at every start.
+  only outside the desktop app. On macOS there is a second reason: the plugin
+  writes `tmp/restart.txt` in the server's folder, which is inside the installed
+  app, and that breaks the app's signature. Cairn, Rapport and Datum load it
+  with no condition today, so each makes that line conditional when it moves
+  here.
+
+  If `config/puma.rb` loads it with no condition, the shell writes a warning in
+  the log at every start. It reads lines, not Ruby: it knows a condition on the
+  same line, an indented line, `=begin` and `=end`, and an `if` or `unless`
+  around it whose `end` is not indented either.
 - **A program meant to outlive it**, such as a browser, should not get its files,
   and on macOS and Linux needs a session of its own.
 - **What Erlang or Elixir starts, through a port or `os:cmd`,** gets neither the

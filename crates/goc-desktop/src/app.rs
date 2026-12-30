@@ -1100,7 +1100,13 @@ mod tests {
         }
 
         fn launch(&self, ctx: &StartContext) -> Result<crate::Launch, String> {
-            let listener = TcpListener::bind(("127.0.0.1", ctx.port)).unwrap();
+            // Another test may have the port, or start a process that gets the
+            // listener it was found with, for a moment.
+            let bound = std::cell::OnceCell::new();
+            soon("the port is free", || {
+                TcpListener::bind(("127.0.0.1", ctx.port)).is_ok_and(|l| bound.set(l).is_ok())
+            });
+            let listener = bound.into_inner().unwrap();
             thread::spawn(move || {
                 while let Ok((mut stream, _)) = listener.accept() {
                     let _ = stream.read(&mut [0u8; 512]);

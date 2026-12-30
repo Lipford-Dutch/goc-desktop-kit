@@ -29,6 +29,9 @@ const SERVER_LOCK: &str = "local-server.lock";
 const APP_GRACE: Duration = Duration::from_secs(5);
 /// How long what a server started may take to end after it, once asked.
 const REST_GRACE: Duration = Duration::from_secs(5);
+/// How long one that was killed may take to be gone.
+#[cfg(unix)]
+const KILL_GRACE: Duration = Duration::from_secs(2);
 /// Where a person ends a program that has no window.
 const TASKS: &str = if cfg!(target_os = "macos") {
     "Activity Monitor"
@@ -343,25 +346,39 @@ impl Log {
 }
 
 /// What to write in the log of a Rails app that always loads Puma's
-/// `tmp_restart`: a restart closes the file that shows its server is alive.
-/// It reads one line of `config/puma.rb`, so it only knows the plain way to
-/// load it, at the start of a line and with no condition after it.
+/// `tmp_restart`. It reads the lines of `config/puma.rb` and knows no Ruby, so
+/// it only finds the plain way to load it: at the start of a line, with no
+/// condition after it, and not in a comment or an `if` or `unless` around it
+/// that starts and ends at the start of a line too.
 pub(crate) fn restart_warning(command: &Command) -> Option<&'static str> {
     let raw = fs::read_to_string(command.get_current_dir()?.join("config/puma.rb")).ok()?;
+    // The line that ends the comment or condition this line is in.
+    let mut until = None;
     let always = raw.lines().any(|line| {
-        let mut words = line
+        let words: Vec<_> = line
             .split('#')
             .next()
             .unwrap_or_default()
-            .split([' ', '(', ')', ':', '"', '\''])
-            .filter(|word| !word.is_empty());
-        line.starts_with("plugin")
-            && words.next() == Some("plugin")
-            && words.next() == Some("tmp_restart")
-            && words.next().is_none()
+            .split([' ', '\t', '(', ')', ':', '"', '\''])
+            .filter(|word| !word.is_empty())
+            .collect();
+        let first = words.first().filter(|word| line.starts_with(**word));
+        if until.is_some() {
+            if first.copied() == until {
+                until = None;
+            }
+            return false;
+        }
+        match first {
+            Some(&"=begin") => until = Some("=end"),
+            Some(&("if" | "unless")) if words.last() != Some(&"end") => until = Some("end"),
+            Some(&"plugin") => return words[1..] == ["tmp_restart"],
+            _ => {}
+        }
+        false
     });
     always.then_some(
-        "warning for the app's developer: config/puma.rb always loads the plugin tmp_restart. A server that restarts itself is lost to the desktop app; load it only outside the desktop app",
+        "warning for the app's developer: config/puma.rb always loads the plugin tmp_restart. A server that restarts itself is lost to the desktop app, and on macOS the tmp/restart.txt it writes inside the installed app breaks the app's signature. Load it only outside the desktop app",
     )
 }
 
@@ -371,6 +388,8 @@ pub(crate) fn restart_warning(command: &Command) -> Option<&'static str> {
 
 pub(crate) struct ServerProcess {
     pid: u32,
+    /// What the log calls it.
+    called: &'static str,
     method: StopMethod,
     control: Control,
     child: Mutex<Child>,
@@ -398,6 +417,7 @@ impl ServerProcess {
         control: Control,
         log: &Log,
         lock: Lock,
+        called: &'static str,
     ) -> Result<Arc<Self>, String> {
         log.trim(LOG_MAX_BYTES);
         let (out, err) = log.outputs();
@@ -420,6 +440,7 @@ impl ServerProcess {
         })?;
         Ok(Arc::new(Self {
             pid: child.id(),
+            called,
             method,
             control,
             #[cfg(windows)]
@@ -627,14 +648,17 @@ fn end_group(pid: u32) {
         return;
     }
     let group = format!("-{pid}");
-    signal("TERM", &group);
-    let deadline = Instant::now() + REST_GRACE;
-    while group_runs(pid) {
-        if Instant::now() >= deadline {
-            signal("KILL", &group);
-            return;
+    // A killed one still takes a moment to go, and has its files, the lock too,
+    // until then.
+    for (name, grace) in [("TERM", REST_GRACE), ("KILL", KILL_GRACE)] {
+        signal(name, &group);
+        let deadline = Instant::now() + grace;
+        while Instant::now() < deadline {
+            if !group_runs(pid) {
+                return;
+            }
+            thread::sleep(POLL);
         }
-        thread::sleep(POLL);
     }
 }
 
@@ -643,10 +667,10 @@ fn end_group(pid: u32) {
 #[cfg(target_os = "linux")]
 fn group_runs(group: u32) -> bool {
     let runs = |stat: String| {
-        // After the name, which may hold anything: the state, the group as the
-        // 3rd field, and how many threads as the 18th. Of a program whose first
-        // thread ended before the others, the state is that of the first.
-        let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+        // The state, the group as the 3rd field, and how many threads as the
+        // 18th. Of a program whose first thread ended before the others, the
+        // state is that of the first.
+        let mut fields = stat.split_whitespace();
         let state = fields.next()?;
         let same = fields.nth(1)? == group.to_string();
         let threads: u32 = fields.nth(14)?.parse().ok()?;
@@ -657,8 +681,18 @@ fn group_runs(group: u32) -> bool {
     };
     processes
         .flatten()
-        .filter_map(|entry| fs::read_to_string(entry.path().join("stat")).ok())
+        .filter_map(|entry| after_name(&entry.path()))
         .any(|stat| runs(stat).unwrap_or(false))
+}
+
+/// What Linux says of a process after its name, from its folder in `/proc`. The
+/// name may hold anything, a `)` too, and need not be text: Linux cuts it at 15
+/// bytes, in the middle of a letter if that is where they end.
+#[cfg(target_os = "linux")]
+fn after_name(process: &Path) -> Option<String> {
+    let stat = fs::read(process.join("stat")).ok()?;
+    let name_end = stat.iter().rposition(|&byte| byte == b')')?;
+    Some(String::from_utf8_lossy(&stat[name_end + 1..]).into_owned())
 }
 
 /// macOS refuses to signal a group in which all have ended.
@@ -741,10 +775,9 @@ mod job {
 #[cfg(target_os = "linux")]
 fn identity(pid: u32) -> Option<String> {
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // After the name, which may hold anything: the 3rd field is the group and
-    // the 20th the start.
-    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    let stat = after_name(Path::new(&format!("/proc/{pid}")))?;
+    // The 3rd field is the group and the 20th the start.
+    let mut fields = stat.split_whitespace();
     let leads = fields.nth(2)? == pid.to_string();
     let started = fields.nth(16)?;
     leads.then(|| format!("{} {started}", boot.trim()))
@@ -798,6 +831,15 @@ struct Record {
     control: Option<Control>,
 }
 
+/// What the log calls a server, or the step before it.
+fn called(preparing: bool) -> &'static str {
+    if preparing {
+        "the preparation step"
+    } else {
+        "the local server"
+    }
+}
+
 /// Starts and stops servers, one at a time, for one data folder.
 pub(crate) struct Lifecycle {
     pub data_dir: PathBuf,
@@ -812,7 +854,8 @@ pub(crate) struct Lifecycle {
 impl Lifecycle {
     pub fn new(data_dir: PathBuf, config_dir: PathBuf, log_file: &str) -> Self {
         Self {
-            log: Log::new(data_dir.join(log_file)),
+            // Put together again with the system's own separator, as it is shown.
+            log: Log::new(data_dir.join(log_file).components().collect()),
             data_dir,
             config_dir,
             app_lock: Mutex::default(),
@@ -896,8 +939,15 @@ impl Lifecycle {
             identity: String::new(),
             control: None,
         });
-        ServerProcess::start(launch.command, method, control, &self.log, lock)
-            .inspect_err(|_| self.forget())
+        ServerProcess::start(
+            launch.command,
+            method,
+            control,
+            &self.log,
+            lock,
+            called(preparing),
+        )
+        .inspect_err(|_| self.forget())
     }
 
     fn save_record(&self, record: &Record) {
@@ -974,7 +1024,8 @@ impl Lifecycle {
             return;
         }
         self.log.line(&format!(
-            "an earlier run left its server running (pid {}); stopping it",
+            "{} from an earlier run is still running (pid {}); stopping it",
+            called(record.preparing),
             record.pid
         ));
         let method = if record.preparing {
@@ -1008,7 +1059,7 @@ impl Lifecycle {
         thread::spawn(move || {
             let how = server.stop();
             this.log
-                .line(&format!("the local server is stopped: {how}"));
+                .line(&format!("{} is stopped: {how}", server.called));
             this.forget();
             *this.stopping.lock().unwrap() -= 1;
             this.idle.notify_all();
@@ -1129,11 +1180,26 @@ mod tests {
             ("plugin :tmp_restart unless ENV[\"DESKTOP\"]", false),
             ("unless ENV[\"DESKTOP\"]\n  plugin :tmp_restart\nend", false),
             ("plugin :solid_queue", false),
+            ("unless ENV[\"DESKTOP\"]\nplugin :tmp_restart\nend", false),
+            ("if(ENV[\"PORT\"])\nplugin :tmp_restart\nend # if", false),
+            ("=begin\nend\nplugin :tmp_restart\n=end", false),
+            // What comes after one of these is outside it again.
+            ("unless a\n  if b\n  end\nend\nplugin :tmp_restart", true),
+            ("if a then b end\nplugin :tmp_restart", true),
+            ("=begin\n=end\nplugin :tmp_restart", true),
         ] {
             let puma = format!("port 3000\n{line}\npidfile \"a\"\n");
             fs::write(dir.0.join("config/puma.rb"), puma).unwrap();
             assert_eq!(restart_warning(&command).is_some(), warns, "{line}");
         }
+    }
+
+    #[test]
+    fn the_logs_path_is_shown_as_the_system_writes_one() {
+        let (data, config) = (PathBuf::from("data"), PathBuf::new());
+        let life = Lifecycle::new(data, config, "logs/desktop.log");
+        let own = ["data", "logs", "desktop.log"].join(std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(life.log.path().display().to_string(), own);
     }
 
     #[test]
@@ -1268,7 +1334,9 @@ mod tests {
 
         /// The process a script said it started, as "child 123".
         fn child(dir: &TempDir) -> String {
+            // Either may be written first.
             wait_for(dir, "up");
+            wait_for(dir, "child ");
             let log = log(dir);
             log.lines()
                 .find_map(|l| l.strip_prefix("child "))
@@ -1470,6 +1538,33 @@ mod tests {
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
             assert_ended(&left);
+        }
+
+        /// Linux cuts a name at 15 bytes, here inside its last letter.
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn a_process_is_seen_whatever_bytes_its_name_holds() {
+            use std::os::unix::process::CommandExt;
+            let dir = TempDir::new();
+            let program = dir.0.join(") Z 1 1 1 1 1 é");
+            std::os::unix::fs::symlink("/bin/sh", &program).unwrap();
+            let mut child = Command::new(program)
+                .args(["-c", "echo up; read line"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .process_group(0)
+                .spawn()
+                .unwrap();
+            // It has its name once it writes.
+            let mut up = [0; 3];
+            child.stdout.take().unwrap().read_exact(&mut up).unwrap();
+            let name = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+            let seen = (group_runs(child.id()), identity(child.id()).is_some());
+            drop(child.stdin.take());
+            child.wait().unwrap();
+            assert!(String::from_utf8(name).is_err());
+            assert_eq!(seen, (true, true));
+            assert!(!group_runs(child.id()));
         }
 
         #[test]
@@ -1682,6 +1777,10 @@ mod tests {
                 assert!(begun.elapsed() < LONG);
                 assert!(step.wait(LONG));
                 wait_for(&dir, "asked");
+                wait_for(&dir, "the preparation step from an earlier run");
+                life.stop_in_background(Arc::clone(&step));
+                assert!(life.wait_idle(LONG));
+                assert!(log(&dir).contains("the preparation step is stopped"));
             }
         }
 
