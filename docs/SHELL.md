@@ -65,7 +65,7 @@ code but 0:
     The data is from a newer version. Install that one, then press Retry.
 
 The window shows it as it is, followed by "See (the log)." It is in the log too,
-with the exit code.
+with the exit code. End the sentence with a full stop, since another follows it.
 
 - **These are the app's words, not the shell's.** The shell does not change,
   shorten or translate them, so the app answers for them. Keith reviews the
@@ -73,11 +73,14 @@ with the exit code.
 - It is one line of plain text in UTF-8, at most 300 characters, and may end in
   a line break. Markup is shown as typed. With anything else, or nothing, the
   window shows the shell's own sentence ("Could not get (name) ready") instead.
+  Spaces and characters that draw nothing count as nothing.
 - Write into the file that is there. The shell reads the one it made, once,
   after the step has ended. A link or another file put in its place, as a tool
   that saves by renaming does, is not read.
 - It is not read if the step ends with exit code 0, takes too long, or is
-  stopped by a quit or a move to another server.
+  stopped by a quit or a move to another server. A step that something else
+  kills, such as `kill` or the system when memory runs out, counts as one that
+  failed, so what it wrote is shown.
 - Only the step gets the variable, not the server. It may be missing, if the
   shell could not make the file; the step has to work without it.
 
@@ -170,9 +173,20 @@ what it leaves behind through its process group.
   Google, unless the app sets `OutsideLinks::NewWindow`; then they do nothing.
   Whatever the app says, the window never goes there. Opening the browser
   happens only while the window is in front, at most once in 2 seconds and 5
-  times a minute. Downloads come only from the server in use, and go to
-  the Downloads folder, which then opens. Where a Linux system has none set, that
-  is `~/Downloads`.
+  times a minute.
+- **Downloads** come only from the server in use and go to the Downloads folder.
+  Finder or Explorer then shows the file; on Linux the folder opens. Where a
+  Linux system has no such folder set, it is `~/Downloads`. A second file of the
+  same name, also one that comes at the same time, is called "name (1).pdf".
+- **A download that fails** is reported in the system's own message box on the
+  window, with the file's name and what to check, and in the log, without the
+  name. One box is open at a time, and three may come in any minute; past that a
+  failure is not reported. Those that wait are dropped when the window moves to
+  another server. A page cannot open or read these boxes. The shell does nothing to
+  what arrived: the web view removes it or leaves it, and the box says if a part
+  may be there, under the file's full name. A look at the folder that takes more
+  than two seconds is not waited for. When the app quits, nobody is told. On Linux WebKit takes a
+  file that was cut short on the way for a whole one, so nothing is said.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it
   stops by itself the window says so, and Retry goes back to the page that was

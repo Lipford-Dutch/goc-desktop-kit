@@ -7,8 +7,10 @@ use std::path::{Path, PathBuf};
 
 /// The environment variable with the path of the file the step writes to.
 pub const STEP_SAYS: &str = "GOC_STEP_SAYS";
-/// In the data folder, while a step runs.
-const FOLDER: &str = "step-says";
+/// How a run's folder in the data folder starts. Each run has its own, so an old
+/// one that is still ending cannot take away a new one's file, and one that a
+/// step locked is not in the way.
+const FOLDER: &str = "step-says-";
 const MAX_CHARS: usize = 300;
 
 /// An empty file for one run of the step. The shell makes it and keeps it open,
@@ -23,12 +25,8 @@ pub struct Says {
 
 impl Says {
     pub fn new(data_dir: &Path) -> io::Result<Self> {
-        let folder = data_dir.join(FOLDER);
-        // A crash may have left one. A link is removed, not followed.
-        match fs::remove_dir_all(&folder) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
+        remove_old(data_dir);
+        let folder = data_dir.join(format!("{FOLDER}{}", random_hex(8)));
         #[allow(unused_mut)]
         let mut builder = DirBuilder::new();
         let mut options = OpenOptions::new();
@@ -40,7 +38,7 @@ impl Says {
             options.mode(0o600);
         }
         builder.create(&folder)?;
-        let path = folder.join(random_hex(16));
+        let path = folder.join("sentence");
         let file = options.open(&path)?;
         Ok(Self { folder, path, file })
     }
@@ -66,7 +64,7 @@ impl Says {
         // What ends the line is not part of it.
         let line = text.strip_suffix('\n').unwrap_or(&text);
         let line = line.strip_suffix('\r').unwrap_or(line);
-        if line.trim().is_empty() {
+        if line.chars().all(is_unseen) {
             Ok(None)
         } else if line.chars().count() > MAX_CHARS {
             Err("it is too long")
@@ -82,6 +80,26 @@ impl Drop for Says {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.folder);
     }
+}
+
+/// What a crash left behind. A link is removed, not followed, and what cannot be
+/// removed stays.
+fn remove_old(data_dir: &Path) {
+    for entry in fs::read_dir(data_dir).into_iter().flatten().flatten() {
+        if entry.file_name().to_string_lossy().starts_with(FOLDER) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+/// A space, or a character that draws nothing at all.
+fn is_unseen(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{17b4}' | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}' | '\u{2800}' | '\u{3164}' | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}' | '\u{ffa0}' | '\u{e0000}'..='\u{e0fff}')
 }
 
 /// Not a control character, another kind of line end, or one of those that
@@ -117,7 +135,14 @@ mod tests {
             assert_eq!(read, Ok(Some(longest)));
         }
 
-        for nothing in ["", "\n", " \r\n"] {
+        for nothing in [
+            "",
+            "\n",
+            " \r\n",
+            "\u{200b}\u{200b}",
+            "\u{feff}\n",
+            "\u{2060} \u{ad}\u{3164}",
+        ] {
             assert_eq!(said(nothing.as_bytes()), Ok(None));
         }
         for long in ["a".repeat(301), "é".repeat(301), "a".repeat(1_000_000)] {
@@ -140,18 +165,52 @@ mod tests {
         assert_eq!(said(b"caf\xe9"), Err("it is not UTF-8"));
     }
 
+    fn folders(dir: &TempDir) -> usize {
+        fs::read_dir(&dir.0).unwrap().count()
+    }
+
     #[test]
     fn every_run_has_a_new_empty_file() {
         let dir = TempDir::new();
-        let folder = dir.0.join(FOLDER);
-        fs::create_dir(&folder).unwrap();
-        fs::write(folder.join("old"), "from before").unwrap();
+        let left = dir.0.join("step-says-left");
+        fs::create_dir(&left).unwrap();
+        fs::write(left.join("sentence"), "from before").unwrap();
         let first = Says::new(&dir.0).unwrap();
         let path = first.path().to_owned();
-        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        assert_eq!(folders(&dir), 1);
         assert_eq!(first.read(), Ok(None));
         assert_ne!(Says::new(&dir.0).unwrap().path(), path);
-        assert!(!folder.exists());
+        assert_eq!(folders(&dir), 0);
+    }
+
+    #[test]
+    fn an_old_run_that_ends_late_leaves_a_new_ones_file_alone() {
+        let dir = TempDir::new();
+        let old = Says::new(&dir.0).unwrap();
+        let new = Says::new(&dir.0).unwrap();
+        drop(old);
+        fs::write(new.path(), "Still here.").unwrap();
+        assert_eq!(new.read(), Ok(Some("Still here.".into())));
+        assert_eq!(folders(&dir), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_a_step_locked_is_not_in_the_way() {
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |p: &Path, mode| {
+            fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = TempDir::new();
+        let locked = Says::new(&dir.0).unwrap();
+        let folder = locked.folder.clone();
+        lock(&folder, 0);
+        drop(locked);
+        assert!(folder.exists());
+        let says = Says::new(&dir.0).unwrap();
+        fs::write(says.path(), "Heard.").unwrap();
+        assert_eq!(says.read(), Ok(Some("Heard.".into())));
+        lock(&folder, 0o700);
     }
 
     #[test]
@@ -175,9 +234,11 @@ mod tests {
         fs::create_dir(&secret).unwrap();
         fs::write(secret.join("key"), "a secret").unwrap();
 
-        // In place of the folder, before the step.
-        symlink(&secret, dir.0.join(FOLDER)).unwrap();
+        // In place of a folder, before the step.
+        let link = dir.0.join("step-says-link");
+        symlink(&secret, &link).unwrap();
         let says = Says::new(&dir.0).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
         assert_eq!(mode(&says.folder), 0o700);
         assert_eq!(mode(says.path()), 0o600);
 

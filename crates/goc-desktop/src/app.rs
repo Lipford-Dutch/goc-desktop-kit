@@ -1,10 +1,11 @@
 //! The window, and moving between servers.
 
+use crate::downloads::{self, spawn_and_forget, Cause, Downloads};
 use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::lock::Lock;
 use crate::menu::{on_menu, Desktop, FormView, Items, NO_FORM, OTHER_FORM, STARTING};
-use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
+use crate::navigation::{navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
 use crate::says::{Says, STEP_SAYS};
@@ -19,7 +20,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -91,6 +92,7 @@ pub(crate) struct AppState {
     runtime: Arc<Mutex<Runtime>>,
     outside: Arc<Mutex<OutsideOpens>>,
     focused: Arc<AtomicBool>,
+    pub(crate) downloads: Arc<Downloads>,
     quitting: Arc<AtomicBool>,
     /// The app was opened again while it was quitting.
     reopen: Arc<AtomicBool>,
@@ -215,7 +217,15 @@ impl AppState {
         self.runtime().snapshot(&self.fixed)
     }
 
-    fn active_origin(&self) -> Option<String> {
+    pub fn name(&self) -> &'static str {
+        self.fixed.name
+    }
+
+    pub fn is_quitting(&self) -> bool {
+        self.quitting.load(Ordering::SeqCst)
+    }
+
+    pub fn active_origin(&self) -> Option<String> {
         self.runtime().active_origin.clone()
     }
 
@@ -321,61 +331,6 @@ fn open_in_browser(url: &Url) {
     });
     if let Some(mut command) = command {
         spawn_and_forget(command.arg(url.as_str()));
-    }
-}
-
-/// The folder for downloads. Linux only knows one if the person's settings name
-/// it, and the web view then uses the folder the app was started from.
-fn downloads_dir(known: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
-    known.or_else(|| Some(home?.join("Downloads")))
-}
-
-/// Puts a download in `dir`, which is made if it is not there. Like the web
-/// view, it does not write over a file of the same name.
-fn keep_in(dir: &Path, destination: &mut PathBuf) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
-    if destination.parent() == Some(dir) {
-        return Ok(());
-    }
-    let name = destination.file_name().unwrap_or("download".as_ref());
-    let mut file = dir.join(name);
-    let (stem, end) = {
-        // A dot that begins the name, as in ".env", ends no stem.
-        let name = name.to_string_lossy();
-        let dot = name.char_indices().skip(1).find(|(_, c)| *c == '.');
-        let (stem, end) = name.split_at(dot.map_or(name.len(), |(at, _)| at));
-        (stem.to_string(), end.to_string())
-    };
-    let mut count = 0;
-    while file.exists() {
-        count += 1;
-        file = dir.join(format!("{stem} ({count}){end}"));
-    }
-    *destination = file;
-    Ok(())
-}
-
-/// Shows a downloaded file in its folder.
-fn reveal(path: &Path) {
-    #[cfg(target_os = "macos")]
-    if let Some(open) = system_program("open") {
-        spawn_and_forget(Command::new(open).arg("-R").arg(path));
-    }
-    #[cfg(target_os = "linux")]
-    if let (Some(dir), Some(open)) = (path.parent(), system_program("xdg-open")) {
-        spawn_and_forget(Command::new(open).arg(dir));
-    }
-    #[cfg(windows)]
-    if let Some(explorer) = system_program("explorer") {
-        let mut select = std::ffi::OsString::from("/select,");
-        select.push(path.as_os_str());
-        spawn_and_forget(Command::new(explorer).arg(select));
-    }
-}
-
-fn spawn_and_forget(command: &mut Command) {
-    if let Ok(mut child) = command.spawn() {
-        thread::spawn(move || child.wait());
     }
 }
 
@@ -655,7 +610,7 @@ fn local_ended(handle: &AppHandle, state: &AppState, server: &Arc<ServerProcess>
     {
         let mut rt = state.runtime();
         let current = rt.local.as_ref().is_some_and(|s| Arc::ptr_eq(s, server));
-        if !current || rt.phase != Phase::Connected || state.quitting.load(Ordering::SeqCst) {
+        if !current || rt.phase != Phase::Connected || state.is_quitting() {
             return;
         }
         state
@@ -1012,7 +967,7 @@ fn quit(handle: &AppHandle, state: &AppState) {
 /// again when it is done.
 fn opened_again(handle: &AppHandle) {
     match handle.try_state::<AppState>() {
-        Some(state) if state.quitting.load(Ordering::SeqCst) => {
+        Some(state) if state.is_quitting() => {
             state.reopen.store(true, Ordering::SeqCst);
         }
         _ => focus_window(handle),
@@ -1088,9 +1043,6 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
     let (for_nav, for_new, for_download) = (state.clone(), state.clone(), state.clone());
     let for_page = state.clone();
     let handle = app.handle().clone();
-    let known = app.path().download_dir().ok();
-    let downloads = downloads_dir(known, app.path().home_dir().ok());
-    let shown = downloads.clone();
     let window = WebviewWindowBuilder::from_config(app.handle(), config)?
         .on_navigation(move |url| {
             let goes = navigation(url, for_nav.active_origin().as_deref(), for_nav.fixed.links);
@@ -1109,31 +1061,26 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
             NewWindowResponse::Deny
         })
         // Without a handler, macOS cancels every download.
-        .on_download(move |_, event| match event {
-            DownloadEvent::Requested { url, destination } => {
-                let may = may_download(&url, for_download.active_origin().as_deref());
-                if let (true, true, Some(dir)) = (may, cfg!(target_os = "linux"), &downloads) {
-                    if let Err(e) = keep_in(dir, destination) {
-                        for_download.life.log.line(&format!(
-                            "could not use {} for a download, so it goes to {}: {e}",
-                            dir.display(),
-                            destination.display()
-                        ));
-                    }
+        .on_download(move |webview, event| {
+            let app = webview.app_handle();
+            match event {
+                DownloadEvent::Requested { url, destination } => {
+                    downloads::requested(app, &for_download, &url, destination)
                 }
-                may
-            }
-            DownloadEvent::Finished { path, success, .. } => {
-                if let (true, Some(file), Some(dir)) = (success, path, &shown) {
-                    if file.starts_with(dir) {
-                        reveal(&file);
+                DownloadEvent::Finished { url, path, success } => {
+                    // On Windows the shell listens itself.
+                    if !for_download.downloads.watched.load(Ordering::SeqCst) {
+                        let (path, cause) = (path.as_deref(), Cause::Unknown);
+                        downloads::finished(app, &for_download, &url, path, success, cause);
                     }
+                    true
                 }
-                true
+                _ => true,
             }
-            _ => true,
         })
         .build()?;
+    #[cfg(windows)]
+    crate::win_downloads::watch(&window, state)?;
 
     let focused = Arc::clone(&state.focused);
     focused.store(window.is_focused().unwrap_or(false), Ordering::SeqCst);
@@ -1198,6 +1145,10 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                 runtime: Arc::new(Mutex::new(Runtime::new(servers))),
                 outside: Arc::default(),
                 focused: Arc::default(),
+                downloads: Arc::new(Downloads::new(
+                    app.path().download_dir().ok(),
+                    app.path().home_dir().ok(),
+                )),
                 quitting: Arc::default(),
                 reopen: Arc::default(),
             };
@@ -1330,6 +1281,7 @@ mod tests {
             life: Arc::new(Lifecycle::new(data, config, "app.log")),
             outside: Arc::default(),
             focused: Arc::default(),
+            downloads: Arc::new(Downloads::new(None, None)),
             quitting: Arc::default(),
             reopen: Arc::default(),
         }
@@ -1469,6 +1421,14 @@ mod tests {
     }
 
     #[cfg(unix)]
+    fn has_step_folder(dir: &crate::files::tests::TempDir) -> bool {
+        std::fs::read_dir(dir.0.join("data"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with("step-says"))
+    }
+
+    #[cfg(unix)]
     #[test]
     fn a_step_that_fails_can_say_why_in_a_sentence_of_its_own() {
         let dir = crate::files::tests::TempDir::new();
@@ -1477,7 +1437,7 @@ mod tests {
             let failed = start_local(&state, 0, || {}, |_, _| {});
             assert!(state.runtime().settle(&state, failed).is_none());
             state.wait_for_stops();
-            assert!(!dir.0.join("data/step-says").exists());
+            assert!(!has_step_folder(&dir));
             let message = state.runtime().message.clone();
             let see = format!(" See {}.", dir.0.join("data/app.log").display());
             message.strip_suffix(&see).unwrap().to_string()
@@ -1518,7 +1478,7 @@ mod tests {
         );
         assert!(start_local(&state, 0, || {}, |_, _| {}).is_ok());
         soon("the server runs", || log(&dir).contains("none"));
-        assert!(!dir.0.join("data/step-says").exists());
+        assert!(!has_step_folder(&dir));
         state.runtime().stop_for_quit(&state.life);
         state.wait_for_stops();
         assert!(!log(&dir).contains("Well."));
@@ -1681,37 +1641,6 @@ mod tests {
         assert_eq!(rt.form_item(2), Ok(0));
         rt.end_form();
         assert_eq!(rt.form_item(2), Err(NO_FORM));
-    }
-
-    #[test]
-    fn a_download_goes_to_the_downloads_folder_also_when_none_is_set() {
-        let home = crate::files::tests::TempDir::new();
-        let home = home.0.as_path();
-        let set = home.join("Loads");
-        let dir = downloads_dir(None, Some(home.into())).unwrap();
-        assert_eq!(dir, home.join("Downloads"));
-        assert_eq!(
-            downloads_dir(Some(set.clone()), Some(home.into())),
-            Some(set)
-        );
-
-        let went = |from: &str| {
-            let mut to = PathBuf::from(from);
-            keep_in(&dir, &mut to).unwrap();
-            std::fs::write(&to, "").unwrap();
-            to.strip_prefix(&dir).unwrap().to_str().unwrap().to_string()
-        };
-        assert_eq!(went("/list.tar.gz"), "list.tar.gz");
-        assert_eq!(went("/list.tar.gz"), "list (1).tar.gz");
-        assert_eq!(went("/list.tar.gz"), "list (2).tar.gz");
-        assert_eq!(went("/list"), "list");
-        assert_eq!(went("/list"), "list (1)");
-        assert_eq!(went("/.env"), ".env");
-        assert_eq!(went("/.env"), ".env (1)");
-        assert_eq!(went("/.env.txt"), ".env.txt");
-        assert_eq!(went("/.env.txt"), ".env (1).txt");
-        // The web view chose it there itself.
-        assert_eq!(went(dir.join("b.csv").to_str().unwrap()), "b.csv");
     }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {

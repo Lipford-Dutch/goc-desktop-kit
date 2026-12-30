@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -454,12 +455,24 @@ case "$1" in
     echo '"Nobody"' > "$config/server-profiles.json"; echo 1 > "$data/local-port" ;;
   --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log" ;;
   --smoke-prepare) touch "$data/prepare-slowly" ;;
+  --smoke-box) echo stopping >> "$data/example.log"
+    case "${FAIL-}" in
+      "box unasked") ;;
+      "box slow") touch -t 200001010000 "$data/quit-asked" ;;
+      *) touch "$data/quit-asked" ;;
+    esac ;;
+  --smoke-download | --smoke-downloads) echo stopping >> "$data/example.log"
+    mkdir -p "$HOME/Downloads"
+    touch "$HOME/Downloads/goc example long.csv" "$data/quit-asked"
+    [ "$1" = --smoke-download ] || touch "$HOME/Downloads/goc example long ("{1,2}").csv"
+    [ "${FAIL-}" != "$1 slow" ] || touch -t 200001010000 "$data/quit-asked" ;;
   --smoke-refused) echo stopping >> "$data/example.log"; echo rejected_profiles >> "$config/server-profiles.json" ;;
 esac
 case "${FAIL-}" in
   "$1 failed") echo "smoke: FAILED: on purpose" >&2 ;;
   "$1 failed, then passed") echo "smoke: FAILED: on purpose" >&2; echo "smoke: passed" ;;
   "$1 silent") ;;
+  "$1 stays") sleep 600 ;;
   "$1 exit") echo "smoke: passed"; exit 3 ;;
   *) echo "smoke: passed" ;;
 esac
@@ -487,7 +500,7 @@ class Smoke(unittest.TestCase):
             env = {k: v for k, v in os.environ.items() if not k.startswith("XDG_")}
             return subprocess.run(
                 ["bash", str(SCRIPTS.parent / "example/smoke.sh"), str(app)],
-                env={**env, "HOME": tmp, "FAIL": fail, "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
+                env={**env, "HOME": tmp, "FAIL": fail, "GOC_EXAMPLE_LIMIT": "50", "PATH": f"{pgrep.parent}:{env['PATH']}"}, capture_output=True, text=True)
 
     def test_an_app_that_passes(self):
         # The one that comes back can be quicker than the script.
@@ -498,7 +511,7 @@ class Smoke(unittest.TestCase):
                 self.assertTrue(done.stdout.endswith("smoke.sh: passed\n"))
 
     def test_an_app_that_does_not(self):
-        runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-refused"]
+        runs = ["--smoke", "--smoke-relaunch", "--smoke-prepare", "--smoke-box", "--smoke-download", "--smoke-downloads", "--smoke-refused"]
         # Its exit code is 0 in all of these but the last.
         for fail, why in [
             *((f"{run} failed", "a check failed") for run in runs),
@@ -508,6 +521,11 @@ class Smoke(unittest.TestCase):
             ("again failed, then passed", "the app that came back failed: a check failed"),
             ("again passed, then failed", "the app that came back failed: a check failed"),
             ("again passed, then more", "the app that came back failed: it did not say that it passed"),
+            ("box unasked", "did not quit with a message box open"),
+            ("box slow", "quitting with a message box open took"),
+            ("--smoke-download slow", "quitting with a download under way took"),
+            ("--smoke-downloads slow", "quitting with three downloads under way took"),
+            ("--smoke-box stays", "it did not end"),
             ("--smoke exit", "exit code 3"),
         ]:
             with self.subTest(fail):
@@ -515,6 +533,21 @@ class Smoke(unittest.TestCase):
                 self.assertNotEqual(done.returncode, 0)
                 self.assertIn(why, done.stderr)
                 self.assertNotIn("smoke.sh: passed", done.stdout)
+
+
+class SharedPackages(unittest.TestCase):
+    def test_there_is_one_copy_of_what_tauri_has_too(self):
+        for lock in ["Cargo.lock", "example/src-tauri/Cargo.lock"]:
+            packages = tomllib.loads((SCRIPTS.parent / lock).read_text())["package"]
+            names = [package["name"] for package in packages]
+            for name in [
+                "objc2",
+                "objc2-app-kit",
+                "webview2-com",
+                "windows-core",
+            ]:
+                with self.subTest(lock=lock, name=name):
+                    self.assertEqual(names.count(name), 1)
 
 
 if __name__ == "__main__":

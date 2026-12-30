@@ -11,6 +11,7 @@
 //! `goc-desktop:default` to local pages only.
 
 mod app;
+mod downloads;
 mod files;
 mod launcher;
 mod lock;
@@ -21,7 +22,13 @@ mod resources;
 mod says;
 mod server;
 mod store;
+#[cfg(any(windows, test))]
+mod tries;
+#[cfg(windows)]
+mod win_downloads;
 
+#[cfg(feature = "smoke")]
+pub use downloads::smoke;
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
 pub use menu::{Action, Answers, Desktop, Field, FieldKind, Form, MenuItem, OnSubmit};
