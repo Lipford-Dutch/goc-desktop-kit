@@ -14,6 +14,16 @@ dist="$1" out="$2" checking=true
 if [ "${3:-}" = describe ]; then
   checking=false VERSION="" SIGNED=false
 fi
+# The bash of macOS ends with 0 when a variable is not set and there is a trap,
+# so only a script that got to its last line has passed.
+mounted="" finished=""
+on_exit() {
+  local status=$?
+  [ -z "$mounted" ] || hdiutil detach "$mounted" -force > /dev/null || true
+  [ -n "$finished" ] || [ "$status" -ne 0 ] || status=1
+  exit "$status"
+}
+trap on_exit EXIT
 work="$(mktemp -d)"
 mkdir -p "$out"
 
@@ -64,7 +74,7 @@ for dmg in "$dist"/*.dmg; do
   mount="$work/mount"
   mkdir "$mount"
   hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg" > /dev/null
-  trap 'hdiutil detach "$mount" -force > /dev/null || true' EXIT
+  mounted="$mount"
   apps=("$mount"/*.app)
   [ "${#apps[@]}" -eq 1 ] || fail "$(basename "$dmg") does not hold one app"
   app="${apps[0]}"
@@ -97,7 +107,7 @@ for dmg in "$dist"/*.dmg; do
   # From the image itself, which cannot be written to.
   check_programs "$app" "$app/Contents/Resources"
   hdiutil detach "$mount" -force > /dev/null
-  trap - EXIT
+  mounted=""
 done
 
 for exe in "$dist"/*-setup.exe; do
@@ -112,3 +122,4 @@ done
 described=("$out"/*.txt)
 [ "${#described[@]}" -gt 0 ] || fail "no installer in $dist"
 wc -l "${described[@]}"
+finished=yes

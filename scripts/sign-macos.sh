@@ -9,9 +9,15 @@ set -euo pipefail
 tarball="$1" out="$2"
 work="$(mktemp -d "$RUNNER_TEMP/sign.XXXXXX")"
 keychain="$work/signing.keychain-db"
+# The bash of macOS ends with 0 when a variable is not set and there is a trap,
+# so only a script that got to its last line has passed.
+finished=""
 cleanup() {
+  local status=$?
   security delete-keychain "$keychain" 2>/dev/null || true
   rm -rf "$work"
+  [ -n "$finished" ] || [ "$status" -ne 0 ] || status=1
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -95,3 +101,4 @@ if [ "$SIGNED" = true ]; then
 fi
 notarize "$dmg"
 staple "$dmg"
+finished=yes

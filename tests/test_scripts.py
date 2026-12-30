@@ -137,6 +137,13 @@ mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s 
         names = re.findall(r"^          (\w+): ", step.split("        env:\n")[1], re.M)
         return names, re.search(r"^        run: (.*)$", step, re.M).group(1)
 
+    def tools(self, folder, system):
+        folder.mkdir()
+        for name, script in {**self.TOOLS, "uname": f"echo {system}"}.items():
+            (folder / name).write_text(f"#!/bin/bash\n{script}\n")
+            (folder / name).chmod(0o755)
+        return {"PATH": f"{folder}:{os.environ['PATH']}"}
+
     def compare(self, platform, kinds):
         names, run = self.step()
         given = {"GH_TOKEN": "x", "COMPARE_WITH": "v1.2.3", "PREFIX": "App", "PLATFORM": platform}
@@ -144,16 +151,12 @@ mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s 
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "scripts").symlink_to(SCRIPTS)
-            (tmp / "tools").mkdir()
             system = {"macos": "Darwin", "windows": "MINGW64_NT", "linux": "Linux"}[platform]
-            for name, script in {**self.TOOLS, "uname": f"echo {system}"}.items():
-                (tmp / "tools" / name).write_text(f"#!/bin/bash\n{script}\n")
-                (tmp / "tools" / name).chmod(0o755)
+            tools = self.tools(tmp / "tools", system)
             (tmp / "described").mkdir()
             for kind in kinds:
                 (tmp / f"described/{kind}.txt").write_text("new\n")
-            env = {name: given[name] for name in names} | {
-                "PATH": f"{tmp}/tools:{os.environ['PATH']}",
+            env = {name: given[name] for name in names} | tools | {
                 "GITHUB_REPOSITORY": "o/r",
                 "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
             }
@@ -172,6 +175,22 @@ mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s 
                 self.assertRegex(summary, r"(?m)^-.*old$")
                 # What an older release was allowed is shown, not refused.
                 self.assertEqual("allow-jit" in summary, platform == "macos")
+
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+    def test_a_check_that_stops_half_way_fails(self):
+        """The bash of macOS says 0 then; CI runs this with it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env = self.tools(tmp / "tools", "Darwin") | {"SIGNED": "false"}  # And no VERSION.
+            (tmp / "dist").mkdir()
+            (tmp / "dist/App.dmg").write_text("")
+            done = subprocess.run(
+                ["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
+                env=env, capture_output=True, text=True, check=False,
+            )
+            self.assertIn("VERSION: unbound variable", done.stderr)
+            self.assertNotEqual(done.returncode, 0)
 
 
 class ResolveRelease(unittest.TestCase):
