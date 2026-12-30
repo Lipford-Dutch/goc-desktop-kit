@@ -40,6 +40,14 @@ const TASKS: &str = if cfg!(target_os = "macos") {
 
 /// What an app says about the server it bundles.
 pub trait LocalServer: Send + Sync + 'static {
+    /// What has to be done before the server starts, such as bringing its
+    /// database up to date. It runs at every start of the server, to its end,
+    /// and only then is [`launch`](Self::launch) asked. See "Before the server"
+    /// in docs/SHELL.md.
+    fn prepare(&self, _ctx: &StartContext) -> Result<Option<Preparation>, String> {
+        Ok(None)
+    }
+
     /// The command that serves on `127.0.0.1` at `ctx.port`. The shell sets
     /// its input and output, its process group and, on Windows, no console.
     /// The server also gets one more open file, which shows that it is alive;
@@ -73,6 +81,26 @@ pub struct StartContext<'a> {
 impl StartContext<'_> {
     pub fn origin(&self) -> String {
         local_origin(self.port)
+    }
+}
+
+/// A command that ends by itself, with exit code 0 if the server may start.
+pub struct Preparation {
+    pub command: Command,
+    /// How long it may take before it is stopped. The server's own time to
+    /// start begins after it.
+    pub timeout: Duration,
+    /// As [`Launch::program`].
+    pub program: Option<String>,
+}
+
+impl Preparation {
+    pub fn new(command: Command, timeout: Duration) -> Self {
+        Self {
+            command,
+            timeout,
+            program: None,
+        }
     }
 }
 
@@ -334,6 +362,8 @@ pub(crate) struct ServerProcess {
 struct End {
     /// How it ended, as the system says it: "exit status: 1".
     how: Option<String>,
+    /// With exit code 0.
+    well: bool,
     /// What it started has ended too.
     all: bool,
 }
@@ -383,15 +413,19 @@ impl ServerProcess {
     pub fn watch(self: &Arc<Self>, on_end: impl FnOnce(&Arc<Self>, String) + Send + 'static) {
         let this = Arc::clone(self);
         thread::spawn(move || {
-            let how = loop {
+            let (how, well) = loop {
                 match has_ended(&mut this.child.lock().unwrap()) {
-                    Ok(Some(status)) => break status.to_string(),
+                    Ok(Some(status)) => break (status.to_string(), status.success()),
                     Ok(None) => {}
-                    Err(e) => break format!("unknown: {e}"),
+                    Err(e) => break (format!("unknown: {e}"), false),
                 }
                 thread::sleep(POLL);
             };
-            this.end.lock().unwrap().how = Some(how.clone());
+            {
+                let mut end = this.end.lock().unwrap();
+                end.how = Some(how.clone());
+                end.well = well;
+            }
             this.changed.notify_all();
             on_end(&this, how);
             this.end_rest();
@@ -415,6 +449,10 @@ impl ServerProcess {
 
     pub fn ended(&self) -> Option<String> {
         self.end.lock().unwrap().how.clone()
+    }
+
+    pub fn ended_well(&self) -> bool {
+        self.end.lock().unwrap().well
     }
 
     fn wait_until(&self, timeout: Duration, done: impl Fn(&End) -> bool) -> bool {
@@ -724,6 +762,10 @@ fn identity(pid: u32) -> Option<String> {
 struct Record {
     /// 0 from just before a start until the server is known.
     pid: u32,
+    /// It is the step before the server, which is asked to stop by a signal
+    /// whatever the server's own way is.
+    #[serde(default)]
+    preparing: bool,
     port: u16,
     data_dir: PathBuf,
     /// The file name of what was started, for a person to look for.
@@ -792,8 +834,39 @@ impl Lifecycle {
         port: u16,
         lock: Lock,
     ) -> Result<Arc<ServerProcess>, String> {
+        self.start_noted(launch, method, control, port, lock, false)
+    }
+
+    /// Starts the step before the server, by the same rules.
+    pub fn start_preparation(
+        &self,
+        step: Preparation,
+        timeout: Duration,
+        control: Control,
+        port: u16,
+        lock: Lock,
+    ) -> Result<Arc<ServerProcess>, String> {
+        let launch = Launch {
+            command: step.command,
+            open_path: String::new(),
+            program: step.program,
+        };
+        let method = StopMethod::Terminate(timeout);
+        self.start_noted(launch, method, control, port, lock, true)
+    }
+
+    fn start_noted(
+        &self,
+        launch: Launch,
+        method: StopMethod,
+        control: Control,
+        port: u16,
+        lock: Lock,
+        preparing: bool,
+    ) -> Result<Arc<ServerProcess>, String> {
         self.save_record(&Record {
             pid: 0,
+            preparing,
             port,
             data_dir: self.data_dir.clone(),
             program: launch.program(),
@@ -881,6 +954,11 @@ impl Lifecycle {
             "an earlier run left its server running (pid {}); stopping it",
             record.pid
         ));
+        let method = if record.preparing {
+            StopMethod::Terminate(method.timeout())
+        } else {
+            method
+        };
         let asked = match (method, &record.control) {
             (StopMethod::Request { path, .. }, Some(control)) => control.ask(path),
             (StopMethod::CloseInput(_), _) => true,
@@ -1529,6 +1607,34 @@ mod tests {
                 drop(server.input.lock().unwrap().take());
                 life.stop_leftover(method).unwrap();
                 assert!(log(&dir).contains("saved"), "it was ended too early");
+            }
+        }
+
+        #[test]
+        fn a_step_left_by_a_crash_is_stopped_whatever_the_servers_way_is() {
+            let request = StopMethod::Request {
+                path: "/stop?token=",
+                timeout: LONG,
+            };
+            for method in [StopMethod::CloseInput(LONG), request] {
+                let dir = TempDir::new();
+                let life = lifecycle(&dir);
+                let script =
+                    "trap 'echo asked; exit 0' TERM; echo up; while :; do sleep 0.05; done";
+                let step = Preparation::new(shell(script), LONG);
+                let lock = life.stop_leftover(method).unwrap();
+                let step = Running(
+                    life.start_preparation(step, LONG, control(), 9, lock)
+                        .unwrap(),
+                );
+                step.watch(|_, _| {});
+                life.record(&step);
+                wait_for(&dir, "up");
+                let begun = Instant::now();
+                assert!(life.stop_leftover(method).is_ok());
+                assert!(begun.elapsed() < LONG);
+                assert!(step.wait(LONG));
+                wait_for(&dir, "asked");
             }
         }
 

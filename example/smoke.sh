@@ -53,6 +53,12 @@ done
 # Let the last of it go before the next run.
 sleep 2
 
+# The step before the server fails, works, and is under way when the app quits.
+touch "$data/prepare-badly"
+"$app" --smoke-prepare || fail "the run with a step that fails failed"
+! running || fail "the step before the server outlived the app"
+rm "$data/prepare-slowly"
+
 # On macOS Tauri will not say where the files of an app opened through a
 # symlink are, so from here on it runs that way.
 if [ "$(uname -s)" = Darwin ]; then

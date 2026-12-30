@@ -2,6 +2,7 @@
 //! standard library. `stage.sh` compiles it into the app's resources.
 //!
 //! goc-example-server <port> <data folder>
+//! goc-example-server prepare <data folder>
 //!
 //! It stops when 127.0.0.1 at the port in GOC_EXAMPLE_CONTROL is asked for
 //! `/stop?token=` and the token there ("<port> <token>"), or without that
@@ -19,6 +20,20 @@ const PAGE: &str = "<!DOCTYPE html><html lang=\"en\"><head><title>Example server
 <body style=\"font-family: system-ui; margin: 3rem\"><h1>It works</h1>\
 <p>This page comes from the server inside the app.</p>\
 <p><a id=\"out\" href=\"https://example.com/\" target=\"_blank\">An outside link</a></p></body></html>";
+
+/// What the app has done before every start of the server. For the smoke test
+/// it can also fail, or take for ever.
+fn prepare(data: PathBuf) {
+    println!("preparing");
+    if data.join("prepare-slowly").exists() {
+        std::thread::sleep(std::time::Duration::from_secs(600));
+    }
+    if data.join("prepare-badly").exists() {
+        println!("no such table");
+        std::process::exit(3);
+    }
+    std::fs::write(data.join("prepared"), "").expect("cannot prepare");
+}
 
 struct Job(PathBuf);
 
@@ -69,6 +84,11 @@ fn main() {
     let (Some(port), Some(data)) = (args.next(), args.next()) else {
         panic!("usage: goc-example-server <port> <data folder>");
     };
+    if port == "prepare" {
+        return prepare(data.into());
+    }
+    let prepared = PathBuf::from(&data).join("prepared");
+    std::fs::remove_file(prepared).expect("the server started before it was prepared for");
     let job = || Job(PathBuf::from(&data).join("job"));
     job().step("running", "lost");
     job().step("handed back", "done");

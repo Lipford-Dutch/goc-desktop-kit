@@ -25,7 +25,7 @@ pub use launcher::Look;
 pub use navigation::OutsideLinks;
 pub use origin::HttpPolicy;
 pub use resources::Resources;
-pub use server::{Control, Launch, LocalServer, PortFile, StartContext, StopMethod};
+pub use server::{Control, Launch, LocalServer, PortFile, Preparation, StartContext, StopMethod};
 
 /// Everything the shell needs to know about an app. [`Shell::new`] takes what
 /// every app must say; the other fields start at the safe choice.

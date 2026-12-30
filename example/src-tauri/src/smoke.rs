@@ -1,7 +1,8 @@
 //! `goc-example-desktop --smoke` drives the running app through its own window
 //! and exits 0 if the shell behaves. `--smoke-refused` does the same with the
 //! list of servers `smoke.sh` writes, and `--smoke-relaunch` opens the app again
-//! while it is quitting. CI runs it on macOS, Windows and Linux:
+//! while it is quitting, and `--smoke-prepare` has the step before the server
+//! fail and then take too long. CI runs it on macOS, Windows and Linux:
 //! it is what shows that the page, the commands and the rules in the crate
 //! work inside a real app.
 
@@ -20,6 +21,7 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                 Some("--smoke") => run,
                 Some("--smoke-refused") => run_refused,
                 Some("--smoke-relaunch") => run_relaunch,
+                Some("--smoke-prepare") => run_prepare,
                 _ => return,
             };
             if matches!(event, RunEvent::Ready) {
@@ -209,6 +211,36 @@ fn run_refused(d: &Driver) -> Result<(), String> {
     )?;
     d.js("document.querySelector('.profile button').click(); 0");
     d.holds("choosing the local workspace opens it", ON_SERVER)?;
+    println!("smoke: passed");
+    Ok(())
+}
+
+/// The step before the server fails, then works, then is still going on when
+/// the app quits.
+fn run_prepare(d: &Driver) -> Result<(), String> {
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let log = serde_json::to_string(&data.join("example.log")).map_err(|e| e.to_string())?;
+    d.until("a step that fails is reported", VIEW, &"view-error".into())?;
+    d.holds(
+        "with where the log is",
+        &format!("document.getElementById('error').textContent.includes({log})"),
+    )?;
+    std::fs::remove_file(data.join("prepare-badly")).map_err(|e| e.to_string())?;
+    d.js("document.getElementById('btn-retry').click(); 0");
+    d.holds(
+        "retry does the step again, then starts the server",
+        ON_SERVER,
+    )?;
+
+    std::fs::write(data.join("prepare-slowly"), "").map_err(|e| e.to_string())?;
+    d.js("fetch('/crash').catch(() => {}); 0");
+    d.until("the server is gone", VIEW, &"view-error".into())?;
+    d.js("document.getElementById('btn-retry').click(); 0");
+    d.until(
+        "a step that goes on is shown",
+        "document.getElementById('status').textContent",
+        &"Getting GoC Example ready…".into(),
+    )?;
     println!("smoke: passed");
     Ok(())
 }
