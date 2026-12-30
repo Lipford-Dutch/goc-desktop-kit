@@ -676,8 +676,8 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
         "[alert, confirm, prompt].every(f => /native code/.test(f))",
     )?;
     let kept = download_files(d)?;
-    for _ in 0..2 {
-        click_download(d, "/save-broken")?;
+    for which in 1..=2 {
+        click_download(d, &format!("/save-broken?{which}"))?;
         thread::sleep(Duration::from_millis(500));
     }
     eventually("a download that fails is reported in a message box", || {
@@ -727,20 +727,32 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
     if log.matches("a download could not be saved to").count() != 2 || log.contains("notes") {
         return Err("the log does not say, without a name, that two failed".into());
     }
-    let mut left = download_files(d)?;
-    left.retain(|file| !kept.contains(file));
-    for file in &left {
-        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
-        println!("smoke: what failed left {file:?}, {size} bytes");
+    nothing_left(d, &kept)?;
+    // Linux takes this one for a whole file.
+    if cfg!(not(target_os = "linux")) {
+        click_download(d, "/save-cut")?;
+        eventually("a lost connection is reported too", || boxes(d) == 1)?;
+        close_box(d);
+        eventually("and that can be closed", || boxes(d) == 0)?;
+        nothing_left(d, &kept)?;
     }
+    Ok(())
+}
+
+/// The part that arrived has the full name, and would be taken for the file.
+fn nothing_left(d: &Driver, kept: &[std::path::PathBuf]) -> Result<(), String> {
+    if download_files(d)? != kept {
+        return Err("a part of a failed download is left".into());
+    }
+    println!("smoke: no part of it is left, and the other files are");
     Ok(())
 }
 
 /// Quits while a message box is open. `smoke.sh` says how long that may take.
 fn run_box(d: &Driver) -> Result<&'static str, String> {
     d.holds("the bundled server is shown", ON_SERVER)?;
-    for _ in 0..2 {
-        click_download(d, "/save-broken")?;
+    for which in 1..=2 {
+        click_download(d, &format!("/save-broken?{which}"))?;
         thread::sleep(Duration::from_millis(500));
     }
     eventually("a message box is open, and one more waits", || {

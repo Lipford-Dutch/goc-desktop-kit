@@ -100,6 +100,17 @@ fn save_as(stream: &mut TcpStream, name: &str, seconds: u64, broken: bool) {
     let _ = stream.write_all(last.as_bytes());
 }
 
+/// A download whose connection is lost before all of it is there.
+fn cut_off(stream: &mut TcpStream) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"goc example cut off.csv\"\r\nContent-Length: 1000\r\nConnection: close\r\n\r\n"
+    );
+    let _ = stream.write_all(&[b'a'; 500]);
+    let _ = stream.flush();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+}
+
 fn main() {
     let mut args = std::env::args().skip(1);
     let (Some(port), Some(data)) = (args.next(), args.next()) else {
@@ -154,7 +165,10 @@ fn main() {
             "/save-slowly?1" | "/save-slowly?2" => {
                 save_as(&mut stream, "goc example at once.csv", 6, false)
             }
-            "/save-broken" => save_as(&mut stream, "goc example contacts & notes.csv", 4, true),
+            "/save-broken?1" | "/save-broken?2" => {
+                save_as(&mut stream, "goc example contacts & notes.csv", 4, true)
+            }
+            "/save-cut" => cut_off(&mut stream),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

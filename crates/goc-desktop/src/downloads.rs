@@ -2,14 +2,15 @@
 //! fails.
 
 use crate::app::{main_window, AppState};
-use crate::files::system_program;
+use crate::files::{random_hex, system_program};
 use crate::navigation::may_download;
 use std::collections::VecDeque;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tauri::AppHandle;
 use url::Url;
 
@@ -30,6 +31,43 @@ struct Pending {
     name: String,
     /// It could not begin, and the person knows.
     told: bool,
+    /// The shell chose `file`, and nothing was there at that time.
+    fresh: bool,
+    begun: SystemTime,
+    /// Another of the same address ended, and the web view did not say which of
+    /// them it was. So `file` may be the other's.
+    unsure: bool,
+    /// It failed, and what it left is being removed.
+    over: bool,
+}
+
+/// A download that failed.
+#[derive(Debug, PartialEq)]
+struct Failed {
+    name: String,
+    file: PathBuf,
+    /// When it began, if what is at `file` can only be its own.
+    own_since: Option<SystemTime>,
+}
+
+/// Why a download failed. The web view knows and wry does not pass it on, so
+/// this is what the shell finds out itself.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Cause {
+    /// The app may not write to the folder.
+    Folder,
+    Disk,
+    Unknown,
+}
+
+impl Cause {
+    fn of(error: &std::io::Error) -> Self {
+        match error.kind() {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Folder,
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::Disk,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// A message that has not been shown.
@@ -38,6 +76,9 @@ struct Message {
     /// that server.
     source: Url,
     name: String,
+    cause: Cause,
+    /// A part of the file may still be there.
+    left: bool,
 }
 
 #[derive(Default)]
@@ -89,8 +130,8 @@ impl Boxes {
 #[derive(Debug, PartialEq)]
 enum End {
     Saved(PathBuf),
-    /// With the name of the file, if it got that far.
-    Failed(Option<String>),
+    /// With what is known of it, if it got that far.
+    Failed(Option<Failed>),
     /// One that was refused, or that the person knows of.
     Nothing,
 }
@@ -135,29 +176,105 @@ impl Downloads {
             }
             None => Ok(()),
         };
+        let none = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
         pending.push(Pending {
             url: url.clone(),
             file: destination.clone(),
             name,
             told: made.is_err(),
+            fresh: self.dir.is_some() && destination.symlink_metadata().is_err_and(none),
+            begun: SystemTime::now(),
+            unsure: false,
+            over: false,
         });
         made
     }
 
     /// Takes in that a download has ended. `path` is only known on some systems,
-    /// and not when it failed.
+    /// and not when it failed. After one that failed, call `forget`.
     fn end(&self, url: &Url, path: Option<&Path>, success: bool) -> End {
         let mut pending = self.pending.lock().unwrap();
-        let by_path = pending.iter().position(|p| path == Some(p.file.as_path()));
-        let at = by_path.or_else(|| pending.iter().position(|p| p.url == *url));
-        match (at.map(|at| pending.remove(at)), success) {
-            (Some(p), true) => End::Saved(p.file),
-            (Some(p), false) if p.told => End::Nothing,
-            (Some(p), false) => End::Failed(Some(p.name)),
-            (None, true) => End::Nothing,
-            (None, false) => End::Failed(None),
+        let by_path = |p: &Pending| !p.over && path == Some(p.file.as_path());
+        let by_url = |p: &Pending| !p.over && p.url == *url;
+        let mut at = pending.iter().position(by_path);
+        if at.is_none() {
+            at = pending.iter().position(by_url);
+            if pending.iter().filter(|p| by_url(p)).count() > 1 {
+                for p in pending.iter_mut().filter(|p| by_url(p)) {
+                    p.unsure = true;
+                }
+            }
         }
+        let Some(at) = at else {
+            return if success {
+                End::Nothing
+            } else {
+                End::Failed(None)
+            };
+        };
+        if success {
+            return End::Saved(pending.remove(at).file);
+        }
+        if pending[at].told {
+            pending.remove(at);
+            return End::Nothing;
+        }
+        let p = &mut pending[at];
+        p.over = true;
+        End::Failed(Some(Failed {
+            name: p.name.clone(),
+            file: p.file.clone(),
+            own_since: (p.fresh && !p.unsure).then_some(p.begun),
+        }))
     }
+
+    /// Another download may have this name again.
+    fn forget(&self, file: &Path) {
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|p| !(p.over && p.file == file));
+    }
+}
+
+impl Failed {
+    /// Removes the part that arrived. It has the full name, so it would be taken
+    /// for the whole file. True if there may still be one. Only a file that was
+    /// not there before the download is touched.
+    fn remove_part(&self) -> bool {
+        // On Windows the web view may have it open for a moment longer.
+        for _ in 0..10 {
+            match self.file.symlink_metadata() {
+                Err(e) if e.kind() == ErrorKind::NotFound => return false,
+                Ok(found) if self.is_own(&found) => {}
+                _ => return true,
+            }
+            if std::fs::remove_file(&self.file).is_ok() {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+
+    /// One that was put there meanwhile is older, unless it is just as new.
+    fn is_own(&self, found: &std::fs::Metadata) -> bool {
+        // Some file systems count in steps of 2 seconds.
+        let since = self.own_since.map(|t| t - Duration::from_secs(2));
+        let new = |time: std::io::Result<SystemTime>| time.ok() >= since;
+        since.is_some() && found.is_file() && (new(found.created()) || new(found.modified()))
+    }
+}
+
+/// Finds out whether a file can be written to `dir`. If so, that says nothing.
+fn cause_in(dir: &Path) -> Cause {
+    let file = dir.join(format!(".goc-{}", random_hex(8)));
+    let mut options = std::fs::OpenOptions::new();
+    let written = options
+        .write(true)
+        .create_new(true)
+        .open(&file)
+        .and_then(|mut f| f.write_all(&[0; 64 * 1024]));
+    let _ = std::fs::remove_file(&file);
+    written.map_or_else(|e| Cause::of(&e), |()| Cause::Unknown)
 }
 
 /// The web view asks to save a file from `url`. False if it may not.
@@ -175,7 +292,13 @@ pub fn requested(
         Err(e) => {
             let name = destination.file_name().unwrap_or_default();
             let name = name.to_string_lossy().into_owned();
-            failed(handle, state, url, Some(name), &format!(": {e}"));
+            let message = Message {
+                source: url.clone(),
+                name,
+                cause: Cause::of(&e),
+                left: false,
+            };
+            failed(handle, state, message, &format!(": {e}"));
             false
         }
     }
@@ -189,24 +312,56 @@ pub fn finished(
     path: Option<&Path>,
     success: bool,
 ) {
+    let quitting = state.is_quitting();
     match state.downloads.end(url, path, success) {
-        End::Saved(file) if !state.is_quitting() => reveal(&file),
-        End::Failed(name) => failed(handle, state, url, name, ""),
+        End::Saved(file) if !quitting => reveal(&file),
+        End::Failed(download) => {
+            let (handle, state, url) = (handle.clone(), state.clone(), url.clone());
+            let clean_up = move || clean_up(&handle, &state, url, download);
+            if quitting {
+                clean_up();
+            } else {
+                // This is the thread that draws the window, and a disk can be slow.
+                thread::spawn(clean_up);
+            }
+        }
         _ => {}
     }
 }
 
+/// After a download that failed: removes the part that arrived, and says so.
+fn clean_up(handle: &AppHandle, state: &AppState, source: Url, download: Option<Failed>) {
+    // One that never began, such as one from another site, is not looked into.
+    let look = download.is_some() && !state.is_quitting();
+    let dir = state.downloads.dir.as_deref().filter(|_| look);
+    // While the part is there: without it a full disk has room again.
+    let cause = dir.map_or(Cause::Unknown, cause_in);
+    let left = download.as_ref().is_some_and(|d| {
+        let left = d.remove_part();
+        state.downloads.forget(&d.file);
+        left
+    });
+    let message = Message {
+        source,
+        name: download.map_or_else(|| "The file".into(), |d| d.name),
+        cause,
+        left,
+    };
+    let why = match cause {
+        Cause::Folder => ": the app may not write there",
+        Cause::Disk => ": the disk is full",
+        Cause::Unknown => "",
+    };
+    failed(handle, state, message, why);
+}
+
 /// Notes a failed download in the log, without the file's name: a log is what
 /// people send to others. Then shows it. Past [`BOXES`] it does neither.
-fn failed(handle: &AppHandle, state: &AppState, url: &Url, name: Option<String>, why: &str) {
+fn failed(handle: &AppHandle, state: &AppState, message: Message, why: &str) {
     // Stopping its server or refusing it ends a download too, and that is no news.
-    if state.is_quitting() || !may_download(url, state.active_origin().as_deref()) {
+    if state.is_quitting() || !may_download(&message.source, state.active_origin().as_deref()) {
         return;
     }
-    let message = Message {
-        source: url.clone(),
-        name: name.unwrap_or_else(|| "The file".into()),
-    };
     let now = Instant::now();
     let shown = {
         let mut boxes = state.downloads.boxes.lock().unwrap();
@@ -240,7 +395,7 @@ fn show_next(handle: &AppHandle, state: &AppState) {
         let Some(message) = next.filter(|_| !state.is_quitting()) else {
             break;
         };
-        let text = sentence(&message.name, state.name(), cfg!(target_os = "macos"));
+        let text = sentence(&message, state.name(), cfg!(target_os = "macos"));
         open_box(&app, text);
         state.downloads.boxes.lock().unwrap().closed();
     });
@@ -282,15 +437,28 @@ fn let_quit(win: &tauri::WebviewWindow) {
     }
 }
 
-fn sentence(name: &str, app: &str, mac: bool) -> String {
+fn sentence(message: &Message, app: &str, mac: bool) -> String {
     let place = if mac {
         " (System Settings > Privacy & Security > Files and Folders)"
     } else {
         ""
     };
+    let folder = format!("that {app} may use that folder{place}");
+    let check = match message.cause {
+        Cause::Folder => folder,
+        Cause::Disk => "that the disk has room".into(),
+        Cause::Unknown => {
+            format!("the connection to the server, {folder}, and that the disk has room")
+        }
+    };
+    let left = if message.left {
+        " Part of the file may be in your Downloads folder."
+    } else {
+        ""
+    };
     format!(
-        "{} could not be saved to your Downloads folder. Check that {app} may use that folder{place} and that the disk has room, then try again.",
-        shown(name)
+        "{} could not be saved to your Downloads folder. Check {check}, then try again.{left}",
+        shown(&message.name)
     )
 }
 
@@ -405,6 +573,8 @@ mod tests {
         Message {
             source: url("/a"),
             name: name.into(),
+            cause: Cause::Unknown,
+            left: false,
         }
     }
 
@@ -483,13 +653,119 @@ mod tests {
 
         // Only some systems say which it was. The name in a message has no number.
         assert_eq!(downloads.end(&url("/a"), Some(&b), true), End::Saved(b));
-        assert_eq!(
-            downloads.end(&url("/c"), None, false),
-            End::Failed(Some("X.csv".into()))
-        );
+        assert_eq!(failed_name(&downloads, "/c"), "X.csv");
         assert_eq!(downloads.end(&url("/a"), None, true), End::Saved(a));
         assert_eq!(downloads.end(&url("/a"), None, true), End::Nothing);
         assert_eq!(downloads.end(&url("/a"), None, false), End::Failed(None));
+    }
+
+    fn fail(downloads: &Downloads, path: &str) -> Failed {
+        match downloads.end(&url(path), None, false) {
+            End::Failed(Some(failed)) => failed,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn failed_name(downloads: &Downloads, path: &str) -> String {
+        fail(downloads, path).name
+    }
+
+    /// Begins one of that name, and lets the web view write a part of it.
+    fn part(downloads: &Downloads, path: &str, name: &str) -> PathBuf {
+        let mut to = PathBuf::from("/elsewhere").join(name);
+        downloads.begin(&url(path), &mut to).unwrap();
+        std::fs::write(&to, "a pa").unwrap();
+        to
+    }
+
+    #[test]
+    fn the_part_of_a_failed_download_is_removed_and_nothing_else() {
+        let home = TempDir::new();
+        let downloads = Downloads::new(Some(home.0.clone()), None);
+        let before = home.0.join("x.csv");
+        std::fs::write(&before, "from before").unwrap();
+        let file = part(&downloads, "/a", "x.csv");
+        assert_eq!(file, home.0.join("x (1).csv"));
+        assert!(!fail(&downloads, "/a").remove_part());
+        assert!(!file.exists());
+        assert_eq!(std::fs::read_to_string(&before).unwrap(), "from before");
+
+        // Its name is not given away before that is done.
+        assert_eq!(part(&downloads, "/b", "x.csv"), home.0.join("x (2).csv"));
+        downloads.forget(&file);
+        assert_eq!(part(&downloads, "/c", "x.csv"), file);
+
+        // The web view may have removed it itself.
+        std::fs::remove_file(&file).unwrap();
+        assert!(!fail(&downloads, "/c").remove_part());
+    }
+
+    #[test]
+    fn what_may_be_another_file_is_left_and_that_is_said() {
+        let home = TempDir::new();
+        let downloads = Downloads::new(Some(home.0.clone()), None);
+        // Two of one address, and nobody says which of them ended.
+        let two = [
+            part(&downloads, "/a", "x.csv"),
+            part(&downloads, "/a", "x.csv"),
+        ];
+        assert!(matches!(
+            downloads.end(&url("/a"), None, true),
+            End::Saved(_)
+        ));
+        assert!(fail(&downloads, "/a").remove_part());
+        assert!(two.iter().all(|file| file.exists()));
+
+        // One that is not where the shell chose.
+        let nowhere = Downloads::new(None, None);
+        let mut to = home.0.join("y.csv");
+        nowhere.begin(&url("/a"), &mut to).unwrap();
+        std::fs::write(&to, "a pa").unwrap();
+        assert!(fail(&nowhere, "/a").remove_part());
+        assert!(to.exists());
+
+        // An older one that was moved there, and a folder.
+        let old = part(&downloads, "/b", "z.csv");
+        let mut failed = fail(&downloads, "/b");
+        failed.own_since = Some(SystemTime::now() + Duration::from_secs(60));
+        assert!(failed.remove_part());
+        assert!(old.exists());
+        std::fs::remove_file(&old).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        failed.own_since = Some(SystemTime::now());
+        assert!(failed.remove_part());
+        assert!(old.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_app_may_not_write_to_is_known_as_the_cause() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = TempDir::new();
+        let may = |mode| {
+            std::fs::set_permissions(&home.0, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        assert_eq!(cause_in(&home.0), Cause::Unknown);
+        assert_eq!(std::fs::read_dir(&home.0).unwrap().count(), 0);
+
+        let downloads = Downloads::new(Some(home.0.clone()), None);
+        let file = part(&downloads, "/a", "x.csv");
+        may(0o500);
+        let (cause, left) = (cause_in(&home.0), fail(&downloads, "/a").remove_part());
+        may(0o700);
+        assert_eq!((cause, left, file.exists()), (Cause::Folder, true, true));
+    }
+
+    #[test]
+    fn an_error_says_which_cause_it_is() {
+        for (kind, cause) in [
+            (ErrorKind::PermissionDenied, Cause::Folder),
+            (ErrorKind::ReadOnlyFilesystem, Cause::Folder),
+            (ErrorKind::StorageFull, Cause::Disk),
+            (ErrorKind::NotFound, Cause::Unknown),
+        ] {
+            assert_eq!(Cause::of(&kind.into()), cause);
+        }
     }
 
     #[test]
@@ -504,10 +780,7 @@ mod tests {
         assert!(begin().is_err());
         std::fs::remove_file(home.0.join("Downloads")).unwrap();
         assert!(begin().is_ok());
-        assert_eq!(
-            downloads.end(&url("/a"), None, false),
-            End::Failed(Some("x.csv".into()))
-        );
+        assert_eq!(failed_name(&downloads, "/a"), "x.csv");
     }
 
     #[test]
@@ -540,13 +813,32 @@ mod tests {
 
     #[test]
     fn the_message_names_the_file_as_it_is_typed_on_one_line() {
+        let says = |cause, left, mac| {
+            let message = Message {
+                cause,
+                left,
+                ..message("a list.csv")
+            };
+            let said = sentence(&message, "Test", mac);
+            let start = "a list.csv could not be saved to your Downloads folder. Check ";
+            said.strip_prefix(start).unwrap().to_string()
+        };
         assert_eq!(
-            sentence("a list.csv", "Test", false),
-            "a list.csv could not be saved to your Downloads folder. Check that Test may use that folder and that the disk has room, then try again."
+            says(Cause::Unknown, false, false),
+            "the connection to the server, that Test may use that folder, and that the disk has room, then try again."
         );
-        assert!(sentence("a", "Test", true).contains(
-            "that folder (System Settings > Privacy & Security > Files and Folders) and"
-        ));
+        assert_eq!(
+            says(Cause::Unknown, true, true),
+            "the connection to the server, that Test may use that folder (System Settings > Privacy & Security > Files and Folders), and that the disk has room, then try again. Part of the file may be in your Downloads folder."
+        );
+        assert_eq!(
+            says(Cause::Folder, false, false),
+            "that Test may use that folder, then try again."
+        );
+        assert_eq!(
+            says(Cause::Disk, false, true),
+            "that the disk has room, then try again."
+        );
         assert_eq!(shown("<b>&amp; %s.csv"), "<b>&amp; %s.csv");
         assert_eq!(shown("a\nb\0\u{202e}c"), "a\u{fffd}b\u{fffd}\u{fffd}c");
         let long = format!("{}é{}.csv", "a".repeat(200), "b".repeat(200));

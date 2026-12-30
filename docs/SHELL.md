@@ -182,8 +182,10 @@ what it leaves behind through its process group.
   window, with the file's name and what to check, and in the log, without the
   name. One box is open at a time, and three may come in any minute; past that a
   failure is not reported. Those that wait are dropped when the window moves to
-  another server. A page cannot open or read these boxes. On Linux WebKit takes a
-  file that was cut short on the way for a whole one, so nothing is said of it.
+  another server. A page cannot open or read these boxes. The part that arrived
+  is removed, if the shell chose where it went and nothing was there before;
+  otherwise the box says that it may be there. On Linux WebKit takes a file that
+  was cut short on the way for a whole one, so nothing is said or removed.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. If it
   stops by itself the window says so, and Retry goes back to the page that was
