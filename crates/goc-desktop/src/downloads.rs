@@ -557,8 +557,9 @@ fn sentence(message: &Message, app: &str, mac: bool) -> String {
 }
 
 /// What a server wrote, such as a file's name, as a message shows it: on one
-/// line, as it is typed, and shortened in the middle to `most`. A character that is not drawn, or that turns the
-/// text around, is shown as one that stands for it.
+/// line, as it is typed, and shortened in the middle to `most`. A character
+/// that is not drawn, or that turns the text around, is shown as one that stands
+/// for it.
 pub fn shown(name: &str, most: usize) -> String {
     let turns = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let visible = |c: char| {
