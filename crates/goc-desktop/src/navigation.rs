@@ -15,7 +15,8 @@ pub enum OutsideLinks {
     NewWindow,
     /// Also an ordinary link and a redirect, such as one to sign in at Google.
     /// The system does not say whether the page or a frame in it is leaving,
-    /// so a frame of another site opens the browser too.
+    /// so a frame of another site opens the browser too. What an app gets if
+    /// it does not say.
     Any,
 }
 

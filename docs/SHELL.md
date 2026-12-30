@@ -37,14 +37,16 @@ Plugins and commands only one app has go in through `Shell::extend`.
 ## What the shell does
 
 - **Addresses.** A saved server is an `https://` origin written plainly, or
-  `http://` where the app's policy allows it: always `localhost`, `127.0.0.1` and
-  `[::1]`, and private networks if the app says so. One an older version accepted and
-  this one refuses is listed, to edit or remove, and never opened.
+  `http://` where the app's policy allows it: always `localhost`, `127.0.0.1`
+  and `[::1]`, and private networks if the app says so. One an older version
+  accepted and this one refuses is listed, to edit or remove, and never opened.
 - **The window** shows the launcher and the server in use, nothing else. A link
   that asks for a new window opens in the browser if it is a web address on
-  another site; with `OutsideLinks::Any`, so do an ordinary link and a redirect,
-  such as one to sign in at Google. That happens only while the window is in
-  front, at most once in 2 seconds and 5 times a minute. Downloads come only from the server in use.
+  another site. So do an ordinary link and a redirect, such as one to sign in at
+  Google, unless the app sets `OutsideLinks::NewWindow`; then they do nothing.
+  Whatever the app says, the window never goes there. Opening the browser
+  happens only while the window is in front, at most once in 2 seconds and 5
+  times a minute. Downloads come only from the server in use.
 - **The bundled server** gets the port it had last time, is asked to stop when
   the app quits or moves to a remote server, and is killed if it does not. One
   left by a crash is stopped at the next start, if it is shown to be the same

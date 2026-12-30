@@ -26,7 +26,8 @@ pub use origin::HttpPolicy;
 pub use resources::Resources;
 pub use server::{Control, Launch, LocalServer, PortFile, StartContext, StopMethod};
 
-/// Everything the shell needs to know about an app.
+/// Everything the shell needs to know about an app. [`Shell::new`] takes what
+/// every app must say; the other fields start at the safe choice.
 pub struct Shell {
     pub look: Look,
     pub http: HttpPolicy,
@@ -37,6 +38,27 @@ pub struct Shell {
     pub server: Box<dyn LocalServer>,
     /// For what only this app has: plugins and commands of its own.
     pub extend: fn(tauri::Builder<tauri::Wry>) -> tauri::Builder<tauri::Wry>,
+}
+
+impl Shell {
+    /// Plain http only for this computer, and links to other sites in the
+    /// browser.
+    pub fn new(
+        look: Look,
+        server: impl LocalServer,
+        port_file: PortFile,
+        log_file: &'static str,
+    ) -> Self {
+        Self {
+            look,
+            http: HttpPolicy::ThisComputer,
+            links: OutsideLinks::Any,
+            port_file,
+            log_file,
+            server: Box::new(server),
+            extend: |builder| builder,
+        }
+    }
 }
 
 /// Runs the app until it quits. Call it first thing in `main`: it notes where
