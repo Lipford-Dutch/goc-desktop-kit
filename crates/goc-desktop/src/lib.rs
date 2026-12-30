@@ -18,6 +18,7 @@ mod menu;
 mod navigation;
 mod origin;
 mod resources;
+mod says;
 mod server;
 mod store;
 
@@ -27,6 +28,7 @@ pub use menu::{Action, Answers, Desktop, Field, FieldKind, Form, MenuItem, OnSub
 pub use navigation::OutsideLinks;
 pub use origin::HttpPolicy;
 pub use resources::Resources;
+pub use says::STEP_SAYS;
 pub use server::{Control, Launch, LocalServer, PortFile, Preparation, StartContext, StopMethod};
 
 /// Everything the shell needs to know about an app. [`Shell::new`] takes what

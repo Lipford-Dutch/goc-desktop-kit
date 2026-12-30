@@ -28,8 +28,12 @@ fn prepare(data: PathBuf) {
     if data.join("prepare-slowly").exists() {
         std::thread::sleep(std::time::Duration::from_secs(600));
     }
-    if data.join("prepare-badly").exists() {
+    // For the smoke test: fail, with what the file holds as the reason.
+    if let Ok(why) = std::fs::read_to_string(data.join("prepare-badly")) {
         println!("no such table");
+        if let Some(says) = std::env::var_os("GOC_STEP_SAYS") {
+            std::fs::write(says, why).expect("cannot say why");
+        }
         std::process::exit(3);
     }
     std::fs::write(data.join("prepared"), "").expect("cannot prepare");

@@ -57,6 +57,30 @@ not write either down for the server.
 - If it does not end with exit code 0, or not in time, the server does not start.
   The window says so, with the full path of the log, and Retry does it again.
 
+**A step that fails can say why, in one sentence the window shows.** The
+environment variable `GOC_STEP_SAYS` (`goc_desktop::STEP_SAYS`) has the path of
+an empty file for it. Write the sentence into that file, then end with any exit
+code but 0:
+
+    The data is from a newer version. Install that one, then press Retry.
+
+The window shows it as it is, followed by "See (the log)." It is in the log too,
+with the exit code.
+
+- **These are the app's words, not the shell's.** The shell does not change,
+  shorten or translate them, so the app answers for them. Keith reviews the
+  wording for each app.
+- It is one line of plain text in UTF-8, at most 300 characters, and may end in
+  a line break. Markup is shown as typed. With anything else, or nothing, the
+  window shows the shell's own sentence ("Could not get (name) ready") instead.
+- Write into the file that is there. The shell reads the one it made, once,
+  after the step has ended. A link or another file put in its place, as a tool
+  that saves by renaming does, is not read.
+- It is not read if the step ends with exit code 0, takes too long, or is
+  stopped by a quit or a move to another server.
+- Only the step gets the variable, not the server. It may be missing, if the
+  shell could not make the file; the step has to work without it.
+
 ### Items of the app's own in the menu
 
 `Shell::menu` is a list of them. They are one group in the Workspace menu, below

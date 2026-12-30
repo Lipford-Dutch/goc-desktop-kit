@@ -7,6 +7,7 @@ use crate::menu::{on_menu, Desktop, FormView, Items, NO_FORM, OTHER_FORM, STARTI
 use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
+use crate::says::{Says, STEP_SAYS};
 use crate::server::{
     http_status, local_origin, restart_warning, Control, Lifecycle, LocalServer, PortFile,
     Preparation, ServerProcess, StartContext,
@@ -339,10 +340,11 @@ fn keep_in(dir: &Path, destination: &mut PathBuf) -> std::io::Result<()> {
     let name = destination.file_name().unwrap_or("download".as_ref());
     let mut file = dir.join(name);
     let (stem, end) = {
+        // A dot that begins the name, as in ".env", ends no stem.
         let name = name.to_string_lossy();
-        let (stem, end) = name.split_once('.').unwrap_or((&name, ""));
-        let dot = if end.is_empty() { "" } else { "." };
-        (stem.to_string(), format!("{dot}{end}"))
+        let dot = name.char_indices().skip(1).find(|(_, c)| *c == '.');
+        let (stem, end) = name.split_at(dot.map_or(name.len(), |(at, _)| at));
+        (stem.to_string(), end.to_string())
     };
     let mut count = 0;
     while file.exists() {
@@ -503,7 +505,7 @@ fn is_ready(state: &AppState, port: u16) -> bool {
 fn run_preparation(
     state: &AppState,
     generation: u64,
-    step: Preparation,
+    mut step: Preparation,
     port: u16,
     control: Control,
     lock: Lock,
@@ -513,6 +515,14 @@ fn run_preparation(
     let see_log = format!("See {}.", state.life.log.path().display());
     let timeout = step.timeout;
     let to_stop = state.fixed.server.stop_method().timeout();
+    let log = &state.life.log;
+    let says = Says::new(state.data_dir())
+        .inspect_err(|e| log.line(&format!("no file for what the step has to say: {e}")))
+        .ok();
+    match &says {
+        Some(says) => step.command.env(STEP_SAYS, says.path()),
+        None => step.command.env_remove(STEP_SAYS),
+    };
     let process = {
         let mut rt = state.current(generation)?;
         let process = state
@@ -541,6 +551,16 @@ fn run_preparation(
         thread::sleep(Duration::from_millis(100));
     };
     if !process.ended_well() {
+        // One that was stopped has nothing to say.
+        drop(state.current(generation)?);
+        match says.map_or(Ok(None), Says::read) {
+            Ok(Some(sentence)) => {
+                log.line(&format!("the step failed ({how}) and said: {sentence}"));
+                return Err(format!("{sentence} {see_log}"));
+            }
+            Ok(None) => {}
+            Err(why) => log.line(&format!("what the step said is not shown: {why}")),
+        }
         return Err(format!("Could not get {name} ready ({how}). {see_log}"));
     }
     // It has ended; this waits for what it started.
@@ -1450,6 +1470,62 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_step_that_fails_can_say_why_in_a_sentence_of_its_own() {
+        let dir = crate::files::tests::TempDir::new();
+        let message = |step: &'static str, timeout| {
+            let state = with_step(&dir, "exit 0", Some((step, timeout)));
+            let failed = start_local(&state, 0, || {}, |_, _| {});
+            assert!(state.runtime().settle(&state, failed).is_none());
+            state.wait_for_stops();
+            assert!(!dir.0.join("data/step-says").exists());
+            let message = state.runtime().message.clone();
+            let see = format!(" See {}.", dir.0.join("data/app.log").display());
+            message.strip_suffix(&see).unwrap().to_string()
+        };
+        let said = message(
+            r#"echo 'A <b>newer</b> one is open.' > "$GOC_STEP_SAYS"; exit 3"#,
+            LONG,
+        );
+        assert_eq!(said, "A <b>newer</b> one is open.");
+        let line = "the step failed (exit status: 3) and said: A <b>newer</b> one is open.";
+        assert!(log(&dir).contains(line));
+
+        let usual = "Could not get Test ready (exit status: 3).";
+        assert_eq!(
+            message(r#"printf 'a\nb' > "$GOC_STEP_SAYS"; exit 3"#, LONG),
+            usual
+        );
+        assert!(log(&dir).contains("not shown: it is not one plain line"));
+        let linked = r#"echo secret > s; ln -sf "$PWD/s" "$GOC_STEP_SAYS"; exit 3"#;
+        assert_eq!(message(linked, LONG), usual);
+
+        // Stopped, not ended by itself.
+        let slow = r#"echo Late. > "$GOC_STEP_SAYS"; exec sleep 600"#;
+        let said = message(slow, Duration::from_secs(1));
+        assert!(said.contains("took longer than"), "{said}");
+        assert!(!log(&dir).contains("Late."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_a_step_says_when_all_is_well_is_not_shown() {
+        let dir = crate::files::tests::TempDir::new();
+        let step = r#"echo Well. > "$GOC_STEP_SAYS""#;
+        let state = with_step(
+            &dir,
+            "echo ${GOC_STEP_SAYS-none}; exec sleep 600",
+            Some((step, LONG)),
+        );
+        assert!(start_local(&state, 0, || {}, |_, _| {}).is_ok());
+        soon("the server runs", || log(&dir).contains("none"));
+        assert!(!dir.0.join("data/step-says").exists());
+        state.runtime().stop_for_quit(&state.life);
+        state.wait_for_stops();
+        assert!(!log(&dir).contains("Well."));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_step_has_its_own_time_and_is_stopped_with_what_it_started() {
         let dir = crate::files::tests::TempDir::new();
         let step = "sleep 600 & echo child $!; wait";
@@ -1629,6 +1705,11 @@ mod tests {
         assert_eq!(went("/list.tar.gz"), "list (1).tar.gz");
         assert_eq!(went("/list.tar.gz"), "list (2).tar.gz");
         assert_eq!(went("/list"), "list");
+        assert_eq!(went("/list"), "list (1)");
+        assert_eq!(went("/.env"), ".env");
+        assert_eq!(went("/.env"), ".env (1)");
+        assert_eq!(went("/.env.txt"), ".env.txt");
+        assert_eq!(went("/.env.txt"), ".env (1).txt");
         // The web view chose it there itself.
         assert_eq!(went(dir.join("b.csv").to_str().unwrap()), "b.csv");
     }

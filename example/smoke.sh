@@ -82,7 +82,7 @@ grep -qx 'smoke: passed' <<< "$(checks)" || fail "the run that is opened again f
 sleep 2
 
 # The step before the server fails, works, and is under way when the app quits.
-touch "$data/prepare-badly"
+echo "The example's data is from a newer version. Install that one, then press Retry." > "$data/prepare-badly"
 run --smoke-prepare "the run with a step that fails failed"
 ! running || fail "the step before the server outlived the app"
 rm "$data/prepare-slowly"
