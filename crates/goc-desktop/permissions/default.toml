@@ -11,4 +11,6 @@ permissions = [
   "allow-remove-server",
   "allow-open-switcher",
   "allow-return-to-active",
+  "allow-submit-form",
+  "allow-close-form",
 ]

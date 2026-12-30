@@ -107,6 +107,7 @@ impl Driver {
 
 /// The view the launcher shows, or null on any other page.
 const VIEW: &str = "(document.querySelector('main > section:not(.hidden)') || {}).id || null";
+const SWITCH: &str = "Switch Server / Workspace…";
 const ON_SERVER: &str = "document.title === 'Example server'";
 
 /// What a run says when all of it was right, for `smoke.sh`.
@@ -142,10 +143,18 @@ fn run(d: &Driver) -> Result<&'static str, String> {
     d.js("fetch('/job/start'); 0");
     d.job_is("a job is running", "running")?;
 
+    run_menu(d)?;
+
     // The launcher: the crate's page, with this app's name and colours.
     d.js("location.href = navigator.userAgent.includes('Windows') ? 'http://tauri.localhost/index.html?view=switcher' : 'tauri://localhost/index.html?view=switcher'; 0");
     d.until("the list of servers opens", VIEW, &"view-switcher".into())?;
     d.holds("it has the app's name", "document.title === 'GoC Example'")?;
+    send(
+        d,
+        "answers with no form open are refused",
+        "1, answers: { name: 'a', secret: 'b' }",
+        "No form is open.",
+    )?;
     d.holds(
         "it has the app's colours and the crate's layout",
         "['#a34400', '#ff8a3d'].includes(getComputedStyle(document.documentElement).getPropertyValue('--brand').trim())
@@ -200,13 +209,323 @@ fn run(d: &Driver) -> Result<&'static str, String> {
         "done",
     )?;
 
-    // A crash.
+    // A crash, on a page that a form was left for with Back.
+    d.js("location.href = '/four'; 0");
+    d.holds("a fourth page is shown", "location.pathname === '/four'")?;
+    open_form(d)?;
+    d.js("history.back(); 0");
+    d.holds("Back leaves the form", "location.pathname === '/four'")?;
     d.js("fetch('/crash').catch(() => {}); 0");
-    d.until("a crash is reported", VIEW, &"view-error".into())?;
+    d.until(
+        "a crash is reported, not the form",
+        VIEW,
+        &"view-error".into(),
+    )?;
     d.js("document.getElementById('btn-retry').click(); 0");
     d.holds("retry starts it again", ON_SERVER)?;
     d.until("at the same address", "location.origin", &home)?;
     Ok(PASSED)
+}
+
+/// The texts in the menu the app's items are in, "-" for a line.
+fn menu_texts(d: &Driver, top: bool) -> Vec<String> {
+    let at = usize::from(cfg!(target_os = "macos") && !top);
+    let menu = d.app.menu().and_then(|menu| menu.items().ok());
+    let items = menu
+        .and_then(|items| {
+            items
+                .get(at)
+                .and_then(|item| item.as_submenu()?.items().ok())
+        })
+        .unwrap_or_default();
+    items
+        .iter()
+        .map(|item| match item.as_menuitem() {
+            Some(item) => item.text().unwrap_or_default(),
+            None => "-".into(),
+        })
+        .collect()
+}
+
+fn menu_is(d: &Driver, what: &str, want: &[&str]) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut got = menu_texts(d, false);
+        // What closes the menu is the system's own on a Mac.
+        got.truncate(want.len());
+        if got == want {
+            println!("smoke: {what}");
+            return Ok(());
+        }
+        if Instant::now() > deadline {
+            return Err(format!("{what}: the menu is {got:?}"));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The app's own items, and its form.
+fn run_menu(d: &Driver) -> Result<(), String> {
+    let desktop = goc_desktop::Desktop::of(&d.app).ok_or("no desktop")?;
+    let data = desktop.data_dir().to_path_buf();
+    let own = [SWITCH, "Reload", "-", "Greet", "Name the example…", "-"];
+    menu_is(d, "the app's items are below Reload", &own)?;
+
+    desktop.show_item("news", "Version 2 is here")?;
+    desktop.show_item("news", "Version 3 is here")?;
+    if cfg!(target_os = "macos") {
+        menu_is(d, "and stay there", &own)?;
+        if menu_texts(d, true).get(1).map(String::as_str) != Some("Version 3 is here") {
+            return Err(format!("no news below About: {:?}", menu_texts(d, true)));
+        }
+    } else {
+        let with_news = [&["Version 3 is here"][..], &own[..]].concat();
+        menu_is(d, "an item with news comes first", &with_news)?;
+    }
+    desktop.hide_item("news")?;
+    desktop.hide_item("greet")?;
+    desktop.hide_item("name")?;
+    menu_is(
+        d,
+        "a group that is empty has no line",
+        &[SWITCH, "Reload", "-"],
+    )?;
+    if menu_texts(d, false).iter().filter(|t| *t == "-").count()
+        > 1 + usize::from(cfg!(target_os = "macos"))
+    {
+        return Err(format!("a line is left: {:?}", menu_texts(d, false)));
+    }
+    desktop.show_item("name", "Name the example…")?;
+    desktop.show_item("greet", "Greet")?;
+    menu_is(d, "items come back in the app's order", &own)?;
+    if desktop.show_item("other", "").is_ok() {
+        return Err("an item the app does not have was shown".into());
+    }
+
+    desktop.choose_item("greet")?;
+    let greeted = data.join("greeted");
+    let port = d.js("location.port");
+    let deadline = Instant::now() + WAIT;
+    while std::fs::read_to_string(&greeted).ok().as_deref() != port.as_str() {
+        if Instant::now() > deadline {
+            return Err("the app's own code did not run".into());
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    println!("smoke: an item runs the app's own code");
+
+    // The form, opened from a page other than the first.
+    d.js("location.href = '/second?x=1'; 0");
+    d.holds("a second page is shown", "location.pathname === '/second'")?;
+    open_form(d)?;
+    screenshot();
+    d.until(
+        "in the app's words",
+        "['app-form-title', 'app-form-text', 'btn-app-form-submit', 'btn-app-form-close', 'app-form-fields'].map(id => document.getElementById(id).textContent).join('|')",
+        &"Name the example|This form is the app's own. The shell draws it.|Save it|Never mind|NameSecret".into(),
+    )?;
+
+    // What only a page that is not the form could send.
+    for (what, answers) in [
+        (
+            "a field the form does not have is refused",
+            "1, answers: { name: 'a', secret: 'b', path: 'c' }",
+        ),
+        (
+            "a form with a field missing is refused",
+            "1, answers: { name: 'a' }",
+        ),
+    ] {
+        send(d, what, answers, "These are not the fields of this form.")?;
+    }
+    for (what, answers, why) in [
+        (
+            "answers for another form are refused",
+            "7, answers: { name: 'a', secret: 'b' }",
+            "This form is no longer the open one.",
+        ),
+        (
+            "an answer that is far too long is refused",
+            "1, answers: { name: 'a'.repeat(20e6), secret: 'b' }",
+            "What you entered is too long.",
+        ),
+    ] {
+        send(d, what, answers, why)?;
+    }
+    if data.join("named").exists() {
+        return Err("the app was given an answer that was refused".into());
+    }
+
+    d.js(
+        "for (const how of [{ isComposing: true }, { keyCode: 229 }]) {
+            document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', ...how }));
+          } 0",
+    );
+    thread::sleep(Duration::from_secs(1));
+    d.until(
+        "Escape while text is composed leaves the form open",
+        VIEW,
+        &"view-form".into(),
+    )?;
+
+    fill_and_send(d, "Ann <i>", "");
+    d.until(
+        "what the app refuses is said",
+        ERROR,
+        &"Enter a secret.".into(),
+    )?;
+    fill_and_send(d, "panic", "hunter1");
+    d.until(
+        "an app that fails in a way nobody meant is told in the shell's words",
+        ERROR,
+        &"Something went wrong, and this may not have been done. Check before you try again."
+            .into(),
+    )?;
+    d.holds(
+        "the secret is gone from the page after a failure too",
+        "document.getElementById('app-form-field-1').value === ''
+           && document.getElementById('app-form-field-0').value === 'panic'",
+    )?;
+    fill_and_send(d, "Ann <i>", "hunter2");
+    d.until(
+        "what the app says of it is shown as text",
+        "document.getElementById('app-form-done').textContent",
+        &"Saved for <b>Ann <i></b>.".into(),
+    )?;
+    d.holds(
+        "the secret is gone from the page, and the button closes it",
+        "document.getElementById('app-form-field-1').value === ''
+           && !document.documentElement.outerHTML.includes('hunter2')
+           && document.getElementById('btn-app-form-close').textContent === 'Done'",
+    )?;
+    if std::fs::read_to_string(data.join("named")).ok().as_deref() != Some("Ann <i>/hunter2") {
+        return Err("the app did not get what was typed".into());
+    }
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds(
+        "closing it goes back to the page it was opened from",
+        &format!("{ON_SERVER} && location.pathname + location.search === '/second?x=1'"),
+    )?;
+    send(
+        d,
+        "a server's page cannot send a form",
+        "1, answers: { name: 'a', secret: 'b' }",
+        "not allowed",
+    )?;
+
+    // Left with the browser's Back.
+    open_form(d)?;
+    d.js("document.getElementById('app-form-field-1').value = 'hunter3'; history.back(); 0");
+    d.holds("Back leaves the form", "location.pathname === '/second'")?;
+    d.js("history.forward(); 0");
+    d.until(
+        "Forward does not bring it back",
+        VIEW,
+        &"view-switcher".into(),
+    )?;
+    d.holds(
+        "nor what was typed in it",
+        "[...document.querySelectorAll('#app-form input')].every(i => i.value === '')",
+    )?;
+    d.js("history.back(); 0");
+    d.holds("Back again", "location.pathname === '/second'")?;
+    d.js("location.href = '/third'; 0");
+    d.holds("a third page is shown", "location.pathname === '/third'")?;
+    open_form(d)?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds(
+        "closing it goes back to the third page, not the second",
+        "location.pathname === '/third'",
+    )?;
+
+    // Closed while the app works on it, and opened and sent again.
+    open_form(d)?;
+    fill_and_send(d, "slow", "hunter4");
+    d.until(
+        "the form says that the app works on it",
+        "document.getElementById('btn-app-form-submit').textContent",
+        &"Saving…".into(),
+    )?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("it can be closed", "location.pathname === '/third'")?;
+    open_form(d)?;
+    fill_and_send(d, "Bob", "hunter5");
+    d.until(
+        "but the next has to wait",
+        ERROR,
+        &"The last one is still being worked on. Wait a moment and try again.".into(),
+    )?;
+    std::fs::write(data.join("go-on"), "").map_err(|e| e.to_string())?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("the third page is back", "location.pathname === '/third'")?;
+
+    let log = std::fs::read_to_string(data.join("example.log")).unwrap_or_default();
+    if !log.contains("the app's code for the form name panicked") {
+        return Err("the log does not say that the app's code failed".into());
+    }
+    if log.contains("hunter") {
+        return Err("the secret is in the log".into());
+    }
+    Ok(())
+}
+
+const ERROR: &str = "document.getElementById('app-form-error').textContent";
+
+fn open_form(d: &Driver) -> Result<(), String> {
+    goc_desktop::Desktop::of(&d.app)
+        .ok_or("no desktop")?
+        .choose_item("name")?;
+    d.until("the form opens", VIEW, &"view-form".into())
+}
+
+fn fill_and_send(d: &Driver, name: &str, secret: &str) {
+    d.js(&format!(
+        "document.getElementById('app-form-field-0').value = '{name}';
+         document.getElementById('app-form-field-1').value = '{secret}';
+         document.getElementById('btn-app-form-submit').click(); 0"
+    ));
+}
+
+/// Without a console window, which would be in front of the app.
+fn powershell() -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut command = std::process::Command::new("powershell");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
+}
+
+/// A picture of the screen, for a person to look at, if CI names a file for it.
+fn screenshot() {
+    let Some(file) = std::env::var_os("GOC_EXAMPLE_SCREENSHOT") else {
+        return;
+    };
+    thread::sleep(Duration::from_secs(1));
+    let mut command = if cfg!(target_os = "macos") {
+        let mut command = std::process::Command::new("screencapture");
+        command.arg("-x").arg(file);
+        command
+    } else if cfg!(windows) {
+        let mut command = powershell();
+        command.args(["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms, System.Drawing; $s = [System.Windows.Forms.SystemInformation]::VirtualScreen; $b = New-Object System.Drawing.Bitmap $s.Width, $s.Height; [System.Drawing.Graphics]::FromImage($b).CopyFromScreen($s.Location, [System.Drawing.Point]::Empty, $s.Size); $b.Save($env:GOC_EXAMPLE_SCREENSHOT)"]);
+        command
+    } else {
+        let mut command = std::process::Command::new("import");
+        command.args(["-window", "root"]).arg(file);
+        command
+    };
+    println!("smoke: screenshot: {:?}", command.status());
+}
+
+/// Sends `sent`, a serial and the answers, as the page would, and expects to be
+/// told `why` not.
+fn send(d: &Driver, what: &str, sent: &str, why: &str) -> Result<(), String> {
+    d.js(&format!(
+        "window.__sent = null;
+         window.__TAURI_INTERNALS__.invoke('plugin:goc-desktop|submit_form', {{ serial: {sent} }})
+           .then(r => {{ window.__sent = r.done ? 'accepted' : r.text; }}, e => {{ window.__sent = String(e); }}); 0"
+    ));
+    d.holds(what, &format!("(window.__sent || '').includes('{why}')"))
 }
 
 fn run_refused(d: &Driver) -> Result<&'static str, String> {

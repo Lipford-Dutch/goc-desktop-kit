@@ -12,6 +12,8 @@ Everything the bundled launcher page needs. Grant it to local pages only, never 
 - `allow-remove-server`
 - `allow-open-switcher`
 - `allow-return-to-active`
+- `allow-submit-form`
+- `allow-close-form`
 
 ## Permission Table
 
@@ -44,6 +46,32 @@ Enables the add_server command without any pre-configured scope.
 <td>
 
 Denies the add_server command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`goc-desktop:allow-close-form`
+
+</td>
+<td>
+
+Enables the close_form command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`goc-desktop:deny-close-form`
+
+</td>
+<td>
+
+Denies the close_form command without any pre-configured scope.
 
 </td>
 </tr>
@@ -200,6 +228,32 @@ Enables the return_to_active command without any pre-configured scope.
 <td>
 
 Denies the return_to_active command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`goc-desktop:allow-submit-form`
+
+</td>
+<td>
+
+Enables the submit_form command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`goc-desktop:deny-submit-form`
+
+</td>
+<td>
+
+Denies the submit_form command without any pre-configured scope.
 
 </td>
 </tr>

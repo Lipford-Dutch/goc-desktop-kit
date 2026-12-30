@@ -1,8 +1,9 @@
-//! The window, the menu, and moving between servers.
+//! The window, and moving between servers.
 
 use crate::files::system_program;
 use crate::launcher::Launcher;
 use crate::lock::Lock;
+use crate::menu::{on_menu, Desktop, FormView, Items, NO_FORM, OTHER_FORM, STARTING};
 use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
@@ -14,6 +15,7 @@ use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store,
 use crate::Shell;
 use serde::Serialize;
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -22,15 +24,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, SubmenuBuilder};
 use tauri::webview::{DownloadEvent, NewWindowResponse};
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewWindow, WebviewWindowBuilder, Wry};
 use url::Url;
 
 const MAIN: &str = "main";
-const MENU_SWITCH: &str = "goc_switch_server";
-const MENU_RELOAD: &str = "goc_reload";
-const MENU_QUIT: &str = "goc_quit";
 const START_TIMEOUT: Duration = Duration::from_secs(60);
 /// On top of a stop's own timeout: to ask, and to kill if that did not help.
 const STOP_GRACE: Duration = Duration::from_secs(10);
@@ -65,6 +63,10 @@ struct Runtime {
     resume: Option<Url>,
     /// How many times the launcher was told how things are.
     told: Cell<u64>,
+    /// An app's form in the window, in place of the launcher.
+    form: Option<OpenForm>,
+    /// How many there have been.
+    forms: u64,
 }
 
 /// What the app is, fixed from the start.
@@ -74,6 +76,7 @@ struct Fixed {
     links: OutsideLinks,
     port_file: PortFile,
     server: Box<dyn LocalServer>,
+    items: Items,
     /// Or why they cannot be found: only the local workspace needs them.
     resources: Result<Resources, String>,
     /// Where Tauri serves the launcher on this system.
@@ -81,7 +84,7 @@ struct Fixed {
 }
 
 #[derive(Clone)]
-struct AppState {
+pub(crate) struct AppState {
     fixed: Arc<Fixed>,
     life: Arc<Lifecycle>,
     runtime: Arc<Mutex<Runtime>>,
@@ -109,6 +112,7 @@ struct Snapshot {
     notice: Option<String>,
     /// Whether to ask before saving an http address of a private network.
     private_http: bool,
+    form: Option<FormView>,
 }
 
 impl Runtime {
@@ -124,6 +128,8 @@ impl Runtime {
             showing_server: false,
             resume: None,
             told: Cell::new(0),
+            form: None,
+            forms: 0,
         }
     }
 
@@ -176,7 +182,7 @@ impl Runtime {
         }
     }
 
-    fn snapshot(&self, http: HttpPolicy) -> Snapshot {
+    fn snapshot(&self, fixed: &Fixed) -> Snapshot {
         let store = self.servers.get();
         self.told.set(self.told.get() + 1);
         Snapshot {
@@ -190,7 +196,11 @@ impl Runtime {
             can_return: self.active_origin.is_some(),
             local_running: self.local_port.is_some(),
             notice: self.servers.notice.clone(),
-            private_http: http == HttpPolicy::PrivateNetworks,
+            private_http: fixed.http == HttpPolicy::PrivateNetworks,
+            form: self
+                .form
+                .as_ref()
+                .and_then(|form| fixed.items.view(form.item, form.serial)),
         }
     }
 }
@@ -201,7 +211,7 @@ impl AppState {
     }
 
     fn snapshot(&self) -> Snapshot {
-        self.runtime().snapshot(self.fixed.http)
+        self.runtime().snapshot(&self.fixed)
     }
 
     fn active_origin(&self) -> Option<String> {
@@ -244,7 +254,7 @@ impl AppState {
 // The window
 // ---------------------------------------------------------------------------
 
-fn main_window(handle: &AppHandle) -> Option<WebviewWindow> {
+pub(crate) fn main_window(handle: &AppHandle) -> Option<WebviewWindow> {
     handle.get_webview_window(MAIN)
 }
 
@@ -282,7 +292,7 @@ fn show_launcher(handle: &AppHandle, state: &AppState) {
     let (there, snapshot) = {
         let mut rt = state.runtime();
         let there = !std::mem::take(&mut rt.showing_server);
-        (there, rt.snapshot(state.fixed.http))
+        (there, rt.snapshot(&state.fixed))
     };
     if there && win.url().is_ok_and(|u| is_bundled_ui_url(&u)) {
         if let Ok(json) = serde_json::to_string(&snapshot) {
@@ -370,6 +380,7 @@ fn activate(handle: &AppHandle, state: &AppState, target: ServerProfile) {
             rt.stop_local(&state.life);
         }
         rt.active_origin = None;
+        rt.form = None;
         rt.phase = Phase::Connecting;
         rt.message = match &target.url {
             Some(url) => format!("Connecting to {url}…"),
@@ -427,7 +438,15 @@ fn finish(
         let Ok(mut rt) = state.current(generation) else {
             return;
         };
-        rt.settle(state, result)
+        let opened = rt.settle(state, result);
+        // A person is typing: the server waits behind the form.
+        match rt.form.as_mut() {
+            Some(form) => {
+                form.behind = opened;
+                None
+            }
+            None => opened,
+        }
     };
     match opened {
         Some(url) => show_server(handle, state, &url),
@@ -595,7 +614,8 @@ fn local_ended(handle: &AppHandle, state: &AppState, server: &Arc<ServerProcess>
             .line(&format!("the local server stopped by itself ({how})"));
         rt.resume = main_window(handle)
             .and_then(|win| win.url().ok())
-            .filter(|url| !is_bundled_ui_url(url));
+            .filter(|url| !is_bundled_ui_url(url))
+            .or_else(|| rt.form.as_mut().and_then(|form| form.behind.take()));
         // What it started may still run; the next start waits for that.
         rt.stop_local(&state.life);
         rt.active_origin = None;
@@ -657,7 +677,7 @@ fn probe_remote(origin: &str) -> Result<(), String> {
 
 #[tauri::command]
 fn get_state(state: State<'_, AppState>) -> Snapshot {
-    state.runtime().showing_server = false;
+    state.runtime().launcher_asks();
     state.snapshot()
 }
 
@@ -745,7 +765,11 @@ fn remove_server(
 /// the window away from it, so it is given up.
 #[tauri::command]
 fn open_switcher(state: State<'_, AppState>) -> Snapshot {
-    state.runtime().cancel_pending(&state.life);
+    {
+        let mut rt = state.runtime();
+        rt.cancel_pending(&state.life);
+        rt.form = None;
+    }
     state.snapshot()
 }
 
@@ -761,87 +785,166 @@ fn return_to_active(handle: AppHandle, state: State<'_, AppState>) {
 }
 
 // ---------------------------------------------------------------------------
-// The menu
+// Forms, and what the menu and an app's own code need
 // ---------------------------------------------------------------------------
 
-fn build_menu(handle: &AppHandle, name: &str) -> tauri::Result<Menu<Wry>> {
-    let switch = MenuItemBuilder::with_id(MENU_SWITCH, "Switch Server / Workspace…")
-        .accelerator("CmdOrCtrl+Shift+S")
-        .build(handle)?;
-    let reload = MenuItemBuilder::with_id(MENU_RELOAD, "Reload")
-        .accelerator("CmdOrCtrl+R")
-        .build(handle)?;
-    // The app's own Quit: the system's ends a Mac app at once, before its
-    // server has stopped.
-    let label = if cfg!(target_os = "macos") {
-        format!("Quit {name}")
-    } else {
-        "Quit".into()
-    };
-    let quit = MenuItemBuilder::with_id(MENU_QUIT, label)
-        .accelerator("CmdOrCtrl+Q")
-        .build(handle)?;
-    let edit = SubmenuBuilder::new(handle, "Edit")
-        .undo()
-        .redo()
-        .separator()
-        .cut()
-        .copy()
-        .paste()
-        .select_all()
-        .build()?;
-    let workspace = SubmenuBuilder::new(handle, "Workspace")
-        .item(&switch)
-        .item(&reload)
-        .separator();
+/// The form in the window. What is typed in it is only ever in the page, until
+/// it is handed to the app.
+struct OpenForm {
+    /// Which of the app's items it belongs to.
+    item: usize,
+    serial: u64,
+    /// The page to go back to.
+    behind: Option<Url>,
+    /// The launcher has loaded since it was opened.
+    drawn: bool,
+}
 
-    if cfg!(target_os = "macos") {
-        let app = SubmenuBuilder::new(handle, name)
-            .about(None)
-            .separator()
-            .services()
-            .separator()
-            .hide()
-            .hide_others()
-            .show_all()
-            .separator()
-            .item(&quit)
-            .build()?;
-        let window = SubmenuBuilder::new(handle, "Window")
-            .minimize()
-            .maximize()
-            .build()?;
-        MenuBuilder::new(handle)
-            .items(&[&app, &workspace.close_window().build()?, &edit, &window])
-            .build()
-    } else {
-        MenuBuilder::new(handle)
-            .items(&[&workspace.item(&quit).build()?, &edit])
-            .build()
+/// What came of sending a form, and what to tell the person.
+#[derive(Serialize)]
+struct Reply {
+    done: bool,
+    text: String,
+}
+
+impl AppState {
+    pub fn items(&self) -> &Items {
+        &self.fixed.items
+    }
+
+    pub fn resources(&self) -> Result<&Resources, String> {
+        self.fixed.resources.as_ref().map_err(Clone::clone)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.life.data_dir
+    }
+
+    pub fn local_port(&self) -> Option<u16> {
+        self.runtime().local_port
+    }
+
+    pub fn log(&self, message: &str) {
+        self.life.log.line(message);
+    }
+
+    pub fn quit(&self, handle: &AppHandle) {
+        quit(handle, self);
+    }
+
+    pub fn show_switcher(&self, handle: &AppHandle) {
+        {
+            let mut rt = self.runtime();
+            rt.cancel_pending(&self.life);
+            rt.form = None;
+            rt.showing_server = false;
+        }
+        self.show_view(handle, "switcher");
+    }
+
+    /// Shows the form of an item. A server that is being opened goes on, and
+    /// is shown when the form is closed. On the main thread.
+    pub fn open_form(&self, handle: &AppHandle, item: usize) {
+        let page = main_window(handle).and_then(|win| win.url().ok());
+        self.runtime().begin_form(item, page);
+        self.show_view(handle, "form");
+    }
+
+    fn show_view(&self, handle: &AppHandle, view: &str) {
+        let mut url = self.fixed.launcher.clone();
+        url.set_query(Some(&format!("view={view}")));
+        if let Some(win) = main_window(handle) {
+            let _ = win.navigate(url);
+        }
     }
 }
 
-fn on_menu(handle: &AppHandle, state: &AppState, id: &str) {
-    match id {
-        MENU_SWITCH => {
-            {
-                let mut rt = state.runtime();
-                rt.cancel_pending(&state.life);
-                rt.showing_server = false;
-            }
-            let mut url = state.fixed.launcher.clone();
-            url.set_query(Some("view=switcher"));
-            if let Some(win) = main_window(handle) {
-                let _ = win.navigate(url);
-            }
+impl Runtime {
+    fn begin_form(&mut self, item: usize, page: Option<Url>) {
+        // The page itself, not `showing_server`: the launcher can still ask how
+        // things are after the window was sent to the server. On the launcher,
+        // it is the page behind the form this one takes the place of.
+        let behind = page
+            .filter(|url| !is_bundled_ui_url(url))
+            .or_else(|| self.form.take()?.behind);
+        self.forms += 1;
+        self.form = Some(OpenForm {
+            item,
+            serial: self.forms,
+            behind,
+            drawn: false,
+        });
+        self.showing_server = false;
+    }
+
+    /// The launcher has loaded, and draws what is open.
+    fn launcher_asks(&mut self) {
+        self.showing_server = false;
+        if let Some(form) = &mut self.form {
+            form.drawn = true;
         }
-        MENU_RELOAD => {
-            if let Some(win) = main_window(handle) {
-                let _ = win.eval("window.location.reload();");
-            }
+    }
+
+    /// The window has gone to another page. If that is a server's, a form that
+    /// was on it was left without being closed, as Back does, and is over. One
+    /// not drawn yet is still to come: this page was on its way before it.
+    fn page_changed(&mut self, url: &Url) {
+        if !is_bundled_ui_url(url) && self.form.as_ref().is_some_and(|form| form.drawn) {
+            self.form = None;
         }
-        MENU_QUIT => quit(handle, state),
-        _ => {}
+    }
+
+    /// The item whose form `serial` is, if that one is open.
+    fn form_item(&self, serial: u64) -> Result<usize, &'static str> {
+        match &self.form {
+            None => Err(NO_FORM),
+            Some(form) if form.serial != serial => Err(OTHER_FORM),
+            Some(form) => Ok(form.item),
+        }
+    }
+
+    /// Returns the page behind the form, if its server is still the one in use.
+    fn end_form(&mut self) -> Option<Url> {
+        self.form
+            .take()?
+            .behind
+            .filter(|url| canonical_http_origin(url) == self.active_origin)
+    }
+}
+
+/// Hands what was typed to the app, for the form a person opened and no other:
+/// the page says which one it drew, and any but the open one is refused. It
+/// fails only in ways nobody meant, for which the page has a sentence. Not on
+/// the main thread, since the app may take its time.
+#[tauri::command(async)]
+fn submit_form(
+    handle: AppHandle,
+    state: State<'_, AppState>,
+    serial: u64,
+    answers: BTreeMap<String, String>,
+) -> Result<Reply, ()> {
+    let item = state.runtime().form_item(serial);
+    let desktop = Desktop::of(&handle).ok_or(STARTING);
+    let result = match item.and_then(|item| Ok((item, desktop?))) {
+        Ok((item, desktop)) => desktop.submit(item, answers).ok_or(())?,
+        Err(why) => Err(why.to_string()),
+    };
+    let done = result.is_ok();
+    let text = result.unwrap_or_else(|why| why);
+    Ok(Reply { done, text })
+}
+
+/// Goes back to the page the form was opened from. `None` if the window is on
+/// its way there; otherwise the launcher shows how things are.
+#[tauri::command]
+fn close_form(handle: AppHandle, state: State<'_, AppState>) -> Option<Snapshot> {
+    let behind = state.runtime().end_form();
+    match behind {
+        Some(url) => {
+            show_server(&handle, &state, &url);
+            None
+        }
+        None => Some(state.snapshot()),
     }
 }
 
@@ -933,6 +1036,7 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
         .ok_or("tauri.conf.json needs a window labelled main with \"create\": false")?;
 
     let (for_nav, for_new, for_download) = (state.clone(), state.clone(), state.clone());
+    let for_page = state.clone();
     let handle = app.handle().clone();
     let downloads = app.path().download_dir().ok();
     let window = WebviewWindowBuilder::from_config(app.handle(), config)?
@@ -943,6 +1047,7 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
             }
             goes == Goes::Here
         })
+        .on_page_load(move |_, page| for_page.runtime().page_changed(page.url()))
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
                 Goes::Here => show_server(&handle, &for_new, &url),
@@ -992,6 +1097,8 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
             remove_server,
             open_switcher,
             return_to_active,
+            submit_form,
+            close_form,
         ])
         .build();
 
@@ -1018,6 +1125,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                     links: shell.links,
                     port_file: shell.port_file,
                     server: shell.server,
+                    items: Items::new(shell.menu)?,
                     resources: Resources::find(
                         app.path().resource_dir().map_err(|e| e.to_string()),
                         exe.as_deref().ok().filter(|_| cfg!(target_os = "macos")),
@@ -1032,7 +1140,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
                 reopen: Arc::default(),
             };
             app.manage(state.clone());
-            app.set_menu(build_menu(&handle, state.fixed.name)?)?;
+            app.set_menu(state.items().build(&handle, state.fixed.name)?)?;
             let for_menu = state.clone();
             app.on_menu_event(move |handle, event| on_menu(handle, &for_menu, event.id().as_ref()));
             #[cfg(unix)]
@@ -1149,6 +1257,7 @@ mod tests {
                 links: OutsideLinks::Any,
                 port_file: PortFile::Plain("port"),
                 server: Box::new(Fake { script, step }),
+                items: Items::new(vec![reset_item()]).unwrap(),
                 resources: Resources::find(Ok(dir.0.clone()), None),
                 launcher: launcher_url(),
             }),
@@ -1219,6 +1328,30 @@ mod tests {
             .unwrap();
         let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
         !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// An item with a form, as an app would give it.
+    #[cfg(unix)]
+    fn reset_item() -> crate::MenuItem {
+        let field = |id, kind| crate::Field {
+            id,
+            label: "Label",
+            kind,
+        };
+        let form = crate::Form {
+            title: "Reset",
+            text: "",
+            fields: vec![
+                field("email", crate::FieldKind::Email),
+                field("password", crate::FieldKind::Password),
+            ],
+            submit: "Reset it",
+            busy: "Resetting…",
+            cancel: "Cancel",
+            close: "Close",
+            on_submit: Box::new(|_, _| Ok(String::new())),
+        };
+        crate::MenuItem::new("reset", "Reset…", crate::Action::Form(form))
     }
 
     #[cfg(unix)]
@@ -1323,6 +1456,113 @@ mod tests {
         for (secs, said) in [(60, "60 seconds"), (90, "90 seconds"), (600, "10 minutes")] {
             assert_eq!(spoken(Duration::from_secs(secs)), said);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_form_goes_back_to_the_page_it_was_opened_from_if_that_may_still_be_shown() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let page = Url::parse("https://a.example/boards/3?tab=1").unwrap();
+        let launcher = launcher_url();
+        let open = |rt: &mut Runtime, showing, page: &Url| {
+            rt.active_origin = Some("https://a.example".into());
+            rt.showing_server = showing;
+            rt.begin_form(0, Some(page.clone()));
+        };
+        let mut rt = state.runtime();
+        open(&mut rt, true, &page);
+        assert!(!rt.showing_server);
+        assert_eq!(rt.end_form(), Some(page.clone()));
+        assert!(rt.form.is_none() && rt.end_form().is_none());
+
+        // The launcher asked for the state when the server was already shown.
+        open(&mut rt, false, &page);
+        assert_eq!(rt.end_form(), Some(page.clone()));
+
+        // Opened from the launcher.
+        open(&mut rt, false, &launcher);
+        assert_eq!(rt.end_form(), None);
+
+        // Opened a second time, over itself.
+        open(&mut rt, true, &page);
+        rt.begin_form(0, Some(launcher));
+        assert_eq!(rt.end_form(), Some(page.clone()));
+
+        // Left without being closed, which nobody noticed, and opened again
+        // from another page.
+        let third = Url::parse("https://a.example/boards/9").unwrap();
+        open(&mut rt, true, &page);
+        rt.begin_form(0, Some(third.clone()));
+        assert_eq!(rt.end_form(), Some(third));
+
+        // The server is no longer the one in use.
+        for now in [None, Some("https://b.example".to_string())] {
+            open(&mut rt, true, &page);
+            rt.active_origin = now;
+            assert_eq!(rt.end_form(), None);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_page_is_told_of_the_form_that_is_open_and_nothing_else_of_the_app() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let form = || serde_json::to_value(state.snapshot()).unwrap()["form"].clone();
+        assert!(form().is_null());
+        state.runtime().begin_form(0, None);
+        let first = form();
+        assert_eq!(
+            first,
+            serde_json::json!({
+                "serial": 1, "title": "Reset", "text": "",
+                "fields": [
+                    { "id": "email", "label": "Label", "kind": "email" },
+                    { "id": "password", "label": "Label", "kind": "password" },
+                ],
+                "submit": "Reset it", "busy": "Resetting…", "cancel": "Cancel", "close": "Close",
+            })
+        );
+        state.runtime().begin_form(0, None);
+        assert_ne!(form()["serial"], first["serial"]);
+        state.runtime().end_form();
+        assert!(form().is_null());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_form_left_for_a_page_of_the_server_is_over() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let page = Url::parse("https://a.example/one").unwrap();
+        let mut rt = state.runtime();
+        rt.begin_form(0, Some(page.clone()));
+        // The page it was opened from was still loading.
+        rt.page_changed(&page);
+        assert!(rt.form.is_some());
+        rt.page_changed(&launcher_url());
+        rt.launcher_asks();
+        rt.page_changed(&launcher_url());
+        assert!(rt.form.is_some());
+        rt.page_changed(&page);
+        assert!(rt.form.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_form_that_is_open_can_be_sent() {
+        let dir = crate::files::tests::TempDir::new();
+        let state = state(&dir, "");
+        let mut rt = state.runtime();
+        assert_eq!(rt.form_item(0), Err(NO_FORM));
+        rt.begin_form(0, None);
+        assert_eq!(rt.form_item(1), Ok(0));
+        rt.begin_form(0, None);
+        assert_eq!(rt.form_item(1), Err(OTHER_FORM));
+        assert_eq!(rt.form_item(2), Ok(0));
+        rt.end_form();
+        assert_eq!(rt.form_item(2), Err(NO_FORM));
     }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
