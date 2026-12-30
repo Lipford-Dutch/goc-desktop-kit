@@ -161,12 +161,18 @@ def main(folder):
     if upload:
         # Without --clobber: a name taken since the check above is an error.
         gh("release", "upload", tag, "--repo", repo, *(str(folder / n) for n in upload))
+    if release["draft"]:
+        # As it is now: somebody may have changed or published it meanwhile.
+        release = find_release(repo, tag)
+        if release is None:
+            raise Refused(f"the release {tag} is gone: it was deleted while this ran")
     if release["draft"] and is_ours(release, sha):
         notes = "\n".join(line for line in release["body"].splitlines() if line != mark(sha))
-        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--notes", notes.strip())
+        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag",
+           "--notes", notes.strip())
     elif release["draft"]:
-        print(f"::warning::{tag} is still a draft: the kit did not make it, so a person has to publish it. "
-              "The installers are on it.")
+        print(f"::warning::{tag} is still a draft: it was not made by the kit for this commit, or was held back, "
+              "so a person has to publish it. The installers are on it.")
     print(f"Uploaded {len(upload)} files to {tag}; {len(wanted) - len(upload)} were already there.")
 
 

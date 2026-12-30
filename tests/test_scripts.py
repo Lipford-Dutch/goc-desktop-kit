@@ -388,6 +388,7 @@ class Publish(unittest.TestCase):
         for name in self.names:
             (self.folder / name).write_text(name)
         self.calls, self.releases, self.tag_sha, self.runs, self.breaks = [], [], SHA, [], None
+        self.meanwhile = lambda: None  # What a person does while the files go up.
         self.env = {
             "GITHUB_REPOSITORY": "o/r", "TAG": "v1.2.3", "SHA": SHA, "PRODUCT": "App",
             "PREFIX": "App", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml",
@@ -407,6 +408,8 @@ class Publish(unittest.TestCase):
                 self.breaks = None
                 raise subprocess.CalledProcessError(1, ["gh", *args], stderr="connection reset")
             self.release(args)
+            if args[1] == "upload":
+                self.meanwhile()
         return ""
 
     def release(self, args):
@@ -464,6 +467,39 @@ class Publish(unittest.TestCase):
                 self.assertIn(f"Uploaded {5 - there} files to v1.2.3; {there} were already there.", said)
                 self.assertNotIn("::warning::", said)
                 self.assertEqual(self.did("release", "create"), [])
+
+    def test_what_a_person_does_meanwhile_counts(self):
+        def writes():
+            self.releases[0]["body"] = f"Read this first.\r\n{publish.mark(SHA)}\r\nMore."
+
+        def holds_back():
+            self.releases[0]["body"] = "Not yet."
+
+        def publishes():
+            self.releases[0] |= {"draft": False, "body": "Out."}
+
+        warning = "::warning::v1.2.3 is still a draft"
+        for person, theirs, draft, body in (
+            (writes, False, False, "Read this first.\nMore."),
+            (holds_back, False, True, "Not yet."),
+            (publishes, False, False, "Out."),
+            (publishes, True, False, "Out."),
+        ):
+            with self.subTest(person.__name__, theirs=theirs):
+                self.meanwhile, self.releases = person, []
+                if theirs:
+                    self.releases = [{"tag_name": "v1.2.3", "draft": True, "assets": [], "body": "Notes",
+                                      "author": {"login": "somebody"}}]
+                self.assertEqual(warning in self.publish(), draft)
+                self.assertEqual((self.releases[0]["draft"], self.releases[0]["body"]), (draft, body))
+        self.meanwhile, self.releases = lambda: self.releases.clear(), []
+        with self.assertRaisesRegex(publish.Refused, "deleted while this ran"):
+            self.publish()
+
+    def test_a_release_is_not_published_without_its_tag(self):
+        self.publish()
+        for step in ("create", "edit"):
+            self.assertIn("--verify-tag", self.did("release", step)[0])
 
     def test_a_draft_that_is_not_the_kit_s_stays_one(self):
         bot, person = "github-actions[bot]", "somebody"

@@ -482,6 +482,7 @@ jobs:
     concurrency:
       group: goc-desktop-publish-${{ needs.meta.outputs.tag }}
       cancel-in-progress: false
+      queue: max # Or a third would cancel the one that waits.
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
