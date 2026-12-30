@@ -18,6 +18,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import publish  # noqa: E402
 import rehearse  # noqa: E402
 
+_gh = publish.gh
+
+
+def gh(*args):
+    """With what GitHub answered, which the error alone does not show."""
+    try:
+        return _gh(*args)
+    except publish.subprocess.CalledProcessError as failed:
+        failed.add_note(f"gh said: {failed.stderr.strip()}")
+        raise
+
+
+publish.gh = gh
+
 # Repository, tag, its kind and its commit. A light tag names the commit itself,
 # an annotated one an object of its own, and GitHub answers differently.
 TAGS = [
@@ -70,8 +84,13 @@ class Rehearse(unittest.TestCase):
         self.assertRegex(self.rehearse(REPO), r"Rehearsed with v\S+ at [0-9a-f]{40}\.")
 
     def test_a_workflow_that_is_not_there_fails(self):
-        with self.assertRaises(publish.subprocess.CalledProcessError):
+        with self.assertRaises(publish.subprocess.CalledProcessError) as failed:
             self.rehearse(REPO, "no-such-workflow.yml")
+        self.assertRegex(failed.exception.__notes__[0], "Not Found")
+
+    def test_a_release_that_is_gone_is_said_at_once(self):
+        with self.assertRaisesRegex(publish.Refused, "v99.0.0 was not published"):
+            rehearse.changes(REPO, "v99.0.0", SHA, "Test", "release.yml")
 
 
 if __name__ == "__main__":
