@@ -104,6 +104,25 @@ mod tests {
     use super::*;
     use crate::files::tests::TempDir;
     use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// A program that would run for minutes.
+    fn waiting() -> Command {
+        let mut command = if cfg!(windows) {
+            let mut c = Command::new("ping");
+            c.args(["-n", "600", "127.0.0.1"]);
+            c
+        } else {
+            let mut c = Command::new("/bin/sleep");
+            c.arg("600");
+            c
+        };
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
 
     #[test]
     fn one_at_a_time_has_it_and_a_program_keeps_it_until_it_ends() {
@@ -115,22 +134,43 @@ mod tests {
         drop(first);
         let lock = take().unwrap();
 
-        let mut command = if cfg!(windows) {
-            let mut c = Command::new("ping");
-            c.args(["-n", "600", "127.0.0.1"]);
-            c
-        } else {
-            let mut c = Command::new("/bin/sleep");
-            c.arg("600");
-            c
-        };
-        command.stdin(Stdio::null()).stdout(Stdio::null());
-        let mut program = lock.spawn(command.stderr(Stdio::null())).unwrap();
+        let mut program = lock.spawn(&mut waiting()).unwrap();
         let held = take().is_none();
         program.kill().unwrap();
         program.wait().unwrap();
         assert!(held, "the program did not get it");
         assert!(take().is_some());
+    }
+
+    #[test]
+    fn a_program_started_in_the_same_moment_does_not_get_it() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.lock");
+        for round in 0..10 {
+            let lock = Lock::take(&path, Duration::ZERO).unwrap().unwrap();
+            let done = AtomicBool::new(false);
+            let (mut program, others) = thread::scope(|scope| {
+                let others = scope.spawn(|| {
+                    let mut others = vec![waiting().spawn().unwrap()];
+                    while !done.load(Ordering::SeqCst) {
+                        others.push(waiting().spawn().unwrap());
+                    }
+                    others
+                });
+                let program = lock.spawn(&mut waiting());
+                done.store(true, Ordering::SeqCst);
+                (program.unwrap(), others.join().unwrap())
+            });
+            program.kill().unwrap();
+            program.wait().unwrap();
+            let free = Lock::take(&path, Duration::ZERO).unwrap().is_some();
+            let count = others.len();
+            for mut other in others {
+                let _ = other.kill();
+                let _ = other.wait();
+            }
+            assert!(free, "round {round}: one of {count} others has it");
+        }
     }
 
     #[test]
