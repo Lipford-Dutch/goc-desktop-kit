@@ -9,7 +9,8 @@ app. `example/` is the smallest app that uses it.
   `Cargo.lock` holds the commit, and builds use `--locked`.
 - `src/main.rs`: a `Shell` (name, logo, colours, wording, http policy, which
   links reach the browser, port file, log file) and a `LocalServer` (the command
-  that starts its server, how to tell it is ready, how to stop it).
+  that starts its server, what has to be done before it, how to tell it is
+  ready, how to stop it).
 - `tauri.conf.json`: its own identifier, product name, icons and window. The
   window is labelled `main` with `"create": false`; `withGlobalTauri` is true;
   there is no `frontendDist`, because the page is in the crate.
@@ -33,6 +34,24 @@ A server with work to hand back on Windows needs one of the last two. Puma's
 control server is a `Request` with the path `/stop?token=`.
 
 Plugins and commands only one app has go in through `Shell::extend`.
+
+### Before the server
+
+An app whose server needs something done first, such as `db:prepare` or an Ecto
+migration, returns it from `LocalServer::prepare`: a command that ends by itself
+and how long it may take. At every start of the server the shell runs it to its
+end, and only then asks for `launch`, which can look at what it made.
+
+- It has its own time limit. The server's 60 seconds begin after it.
+- It has the lock, the log and the process group of a server. Quitting, or
+  moving to another server, stops it: with SIGTERM and then a kill, in the time
+  the app gives its server. Windows cannot ask, so there it is ended at once,
+  and has to be something that can be ended at any moment, as a migration in a
+  transaction is.
+- One that a crash left is stopped at the next start.
+- What it leaves running is ended before the server starts.
+- If it does not end with exit code 0, or not in time, the server does not start.
+  The window says so, with the full path of the log, and Retry does it again.
 
 ### What a server must not do
 

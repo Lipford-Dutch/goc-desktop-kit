@@ -14,6 +14,7 @@ get() {
   curl -fsS --retry 20 --retry-delay 1 --retry-connrefused --max-time 30 "http://127.0.0.1:$1"
 }
 start() {
+  "$server" prepare "$data"
   GOC_EXAMPLE_CONTROL="$control secret" "$server" "$port" "$data" &
   pid=$!
 }

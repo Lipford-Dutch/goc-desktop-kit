@@ -3,21 +3,32 @@
 mod smoke;
 
 use goc_desktop::{
-    Launch, LocalServer, Look, OutsideLinks, PortFile, Shell, StartContext, StopMethod,
+    Launch, LocalServer, Look, OutsideLinks, PortFile, Preparation, Shell, StartContext, StopMethod,
 };
 use std::process::Command;
 use std::time::Duration;
 
 struct ExampleServer;
 
+fn server(ctx: &StartContext) -> Result<Command, String> {
+    let name = if cfg!(windows) {
+        "goc-example-server.exe"
+    } else {
+        "goc-example-server"
+    };
+    let file = ctx.resources.file(&format!("resources/bin/{name}"))?;
+    Ok(Command::new(file))
+}
+
 impl LocalServer for ExampleServer {
+    fn prepare(&self, ctx: &StartContext) -> Result<Option<Preparation>, String> {
+        let mut command = server(ctx)?;
+        command.arg("prepare").arg(ctx.data_dir);
+        Ok(Some(Preparation::new(command, Duration::from_secs(300))))
+    }
+
     fn launch(&self, ctx: &StartContext) -> Result<Launch, String> {
-        let name = if cfg!(windows) {
-            "goc-example-server.exe"
-        } else {
-            "goc-example-server"
-        };
-        let mut command = Command::new(ctx.resources.file(&format!("resources/bin/{name}"))?);
+        let mut command = server(ctx)?;
         command.arg(ctx.port.to_string()).arg(ctx.data_dir);
         if matches!(self.stop_method(), StopMethod::Request { .. }) {
             let control = format!("{} {}", ctx.control.port, ctx.control.token);

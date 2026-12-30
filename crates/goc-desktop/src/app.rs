@@ -2,12 +2,13 @@
 
 use crate::files::system_program;
 use crate::launcher::Launcher;
+use crate::lock::Lock;
 use crate::navigation::{may_download, navigation, new_window, Goes, OutsideLinks, OutsideOpens};
 use crate::origin::{canonical_http_origin, is_bundled_ui_url, launcher_url, HttpPolicy};
 use crate::resources::Resources;
 use crate::server::{
-    http_status, local_origin, Control, Lifecycle, LocalServer, PortFile, ServerProcess,
-    StartContext,
+    http_status, local_origin, Control, Lifecycle, LocalServer, PortFile, Preparation,
+    ServerProcess, StartContext,
 };
 use crate::store::{RemoteRecord, SavedServers, ServerMode, ServerProfile, Store, FILE_NAME};
 use crate::Shell;
@@ -198,6 +199,27 @@ impl AppState {
         self.runtime().active_origin.clone()
     }
 
+    fn choose_ports(&self) -> Result<(u16, Control), String> {
+        let port = self
+            .fixed
+            .port_file
+            .choose(&self.life.config_dir, &self.life.data_dir)?;
+        Ok((port, Control::new(port)?))
+    }
+
+    fn start_context<'a>(
+        &'a self,
+        port: u16,
+        control: &'a Control,
+    ) -> Result<StartContext<'a>, String> {
+        Ok(StartContext {
+            resources: self.fixed.resources.as_ref().map_err(Clone::clone)?,
+            data_dir: &self.life.data_dir,
+            port,
+            control,
+        })
+    }
+
     /// The runtime, if `generation` is still the current switch.
     fn current(&self, generation: u64) -> Result<MutexGuard<'_, Runtime>, String> {
         let rt = self.runtime();
@@ -342,7 +364,7 @@ fn activate(handle: &AppHandle, state: &AppState, target: ServerProfile) {
         rt.phase = Phase::Connecting;
         rt.message = match &target.url {
             Some(url) => format!("Connecting to {url}…"),
-            None => format!("Starting {}…", state.fixed.name),
+            None => starting_message(state.fixed.name),
         };
         (rt.generation, rt.local_port)
     };
@@ -363,8 +385,16 @@ fn activate(handle: &AppHandle, state: &AppState, target: ServerProfile) {
             None => match running_port.filter(|port| is_ready(&state, *port)) {
                 Some(port) => Ok((local_origin(port), "/".to_string())),
                 None => {
+                    let show = || {
+                        let (app, state) = (handle.clone(), state.clone());
+                        let _ = handle.run_on_main_thread(move || {
+                            if state.current(generation).is_ok() {
+                                show_launcher(&app, &state);
+                            }
+                        });
+                    };
                     let (app, watched) = (handle.clone(), state.clone());
-                    start_local(&state, generation, move |server, how| {
+                    start_local(&state, generation, show, move |server, how| {
                         let (to, server) = (app.clone(), Arc::clone(server));
                         let _ = app
                             .run_on_main_thread(move || local_ended(&to, &watched, &server, &how));
@@ -400,9 +430,73 @@ fn stopped_message(name: &str) -> String {
     format!("{name}'s local server stopped. Start it again?")
 }
 
+fn starting_message(name: &str) -> String {
+    format!("Starting {name}…")
+}
+
 fn is_ready(state: &AppState, port: u16) -> bool {
     let server = &state.fixed.server;
     http_status(port, server.health_path()).is_some_and(|status| server.is_healthy(status))
+}
+
+/// Does what the app wants done before its server and waits until it is. The
+/// step is held as the server is, so a switch or a quit stops it. `show` runs
+/// when there is something new to say.
+fn run_preparation(
+    state: &AppState,
+    generation: u64,
+    step: Preparation,
+    port: u16,
+    control: Control,
+    lock: Lock,
+    show: impl Fn(),
+) -> Result<(), String> {
+    let name = state.fixed.name;
+    let see_log = format!("See {}.", state.life.log.path().display());
+    let timeout = step.timeout;
+    let to_stop = state.fixed.server.stop_method().timeout();
+    let process = {
+        let mut rt = state.current(generation)?;
+        let process = state
+            .life
+            .start_preparation(step, to_stop, control, port, lock)?;
+        rt.local = Some(Arc::clone(&process));
+        rt.message = format!("Getting {name} ready…");
+        process
+    };
+    process.watch(|_, _| {});
+    show();
+    state.life.record(&process);
+
+    let deadline = Instant::now() + timeout;
+    let how = loop {
+        drop(state.current(generation)?);
+        if let Some(how) = process.ended() {
+            break how;
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Getting {name} ready took longer than {}, so it was stopped. {see_log}",
+                spoken(timeout)
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    if !process.ended_well() {
+        return Err(format!("Could not get {name} ready ({how}). {see_log}"));
+    }
+    // It has ended; this waits for what it started.
+    process.stop();
+    state.current(generation)?.message = starting_message(name);
+    show();
+    Ok(())
+}
+
+fn spoken(time: Duration) -> String {
+    match time.as_secs() {
+        secs if secs >= 120 && secs % 60 == 0 => format!("{} minutes", secs / 60),
+        secs => format!("{secs} seconds"),
+    }
 }
 
 /// Starts the bundled server and waits until it answers. Returns its origin
@@ -410,6 +504,7 @@ fn is_ready(state: &AppState, port: u16) -> bool {
 fn start_local(
     state: &AppState,
     generation: u64,
+    show: impl Fn(),
     on_end: impl FnOnce(&Arc<ServerProcess>, String) + Send + 'static,
 ) -> Result<(String, String), String> {
     let name = state.fixed.name;
@@ -424,18 +519,23 @@ fn start_local(
     }
     state.life.prepare_folders()?;
     state.life.claim()?;
-    let lock = state.life.stop_leftover(method)?;
-    let port = state
+    let mut lock = state.life.stop_leftover(method)?;
+    let (mut port, mut control) = state.choose_ports()?;
+    let step = state
         .fixed
-        .port_file
-        .choose(&state.life.config_dir, &state.life.data_dir)?;
-    let control = Control::new(port)?;
-    let launch = state.fixed.server.launch(&StartContext {
-        resources: state.fixed.resources.as_ref().map_err(Clone::clone)?,
-        data_dir: &state.life.data_dir,
-        port,
-        control: &control,
-    })?;
+        .server
+        .prepare(&state.start_context(port, &control)?)?;
+    if let Some(step) = step {
+        run_preparation(state, generation, step, port, control, lock, show)?;
+        // Free only if nothing the step started still uses the data.
+        lock = state.life.stop_leftover(method)?;
+        // It can have taken minutes, and another program the port.
+        (port, control) = state.choose_ports()?;
+    }
+    let launch = state
+        .fixed
+        .server
+        .launch(&state.start_context(port, &control)?)?;
 
     let open_path = launch.open_path.clone();
 
@@ -971,10 +1071,22 @@ mod tests {
 
     /// A server that runs `script`; the test itself answers on its port.
     #[cfg(unix)]
-    struct Fake(&'static str);
+    struct Fake {
+        script: &'static str,
+        /// A step to do first, and its time limit.
+        step: Option<(&'static str, Duration)>,
+    }
 
     #[cfg(unix)]
     impl LocalServer for Fake {
+        fn prepare(&self, ctx: &StartContext) -> Result<Option<Preparation>, String> {
+            Ok(self.step.map(|(script, timeout)| {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", script]).current_dir(ctx.data_dir);
+                Preparation::new(command, timeout)
+            }))
+        }
+
         fn launch(&self, ctx: &StartContext) -> Result<crate::Launch, String> {
             let listener = TcpListener::bind(("127.0.0.1", ctx.port)).unwrap();
             thread::spawn(move || {
@@ -986,8 +1098,12 @@ mod tests {
                 }
             });
             let mut command = Command::new("/bin/sh");
-            command.args(["-c", self.0]);
-            Ok(crate::Launch::new(command, "/"))
+            command.args(["-c", self.script]).current_dir(ctx.data_dir);
+            let first = !ctx.data_dir.join("made").exists();
+            Ok(crate::Launch::new(
+                command,
+                if first { "/" } else { "/made" },
+            ))
         }
 
         fn stop_method(&self) -> crate::StopMethod {
@@ -997,6 +1113,15 @@ mod tests {
 
     #[cfg(unix)]
     fn state(dir: &crate::files::tests::TempDir, script: &'static str) -> AppState {
+        with_step(dir, script, None)
+    }
+
+    #[cfg(unix)]
+    fn with_step(
+        dir: &crate::files::tests::TempDir,
+        script: &'static str,
+        step: Option<(&'static str, Duration)>,
+    ) -> AppState {
         let (data, config) = (dir.0.join("data"), dir.0.join("config"));
         let http = HttpPolicy::ThisComputer;
         AppState {
@@ -1005,7 +1130,7 @@ mod tests {
                 http,
                 links: OutsideLinks::Any,
                 port_file: PortFile::Plain("port"),
-                server: Box::new(Fake(script)),
+                server: Box::new(Fake { script, step }),
                 resources: Resources::find(Ok(dir.0.clone()), None),
                 launcher: launcher_url(),
             }),
@@ -1026,9 +1151,9 @@ mod tests {
     fn a_started_server_is_noted_for_the_next_run_and_a_second_copy_leaves_it_alone() {
         let dir = crate::files::tests::TempDir::new();
         let first = state(&dir, "exec sleep 600");
-        let opened = start_local(&first, 0, |_, _| {});
+        let opened = start_local(&first, 0, || {}, |_, _| {});
         let note = std::fs::read_to_string(dir.0.join("config/local-server.json"));
-        let second = start_local(&state(&dir, "exec sleep 600"), 0, |_, _| {});
+        let second = start_local(&state(&dir, "exec sleep 600"), 0, || {}, |_, _| {});
         let server = first.runtime().local.clone().unwrap();
         let alive = server.ended().is_none();
         first.runtime().stop_for_quit(&first.life);
@@ -1047,7 +1172,7 @@ mod tests {
     fn a_server_that_answered_and_ended_is_not_opened() {
         let dir = crate::files::tests::TempDir::new();
         let state = state(&dir, "exec sleep 600");
-        let opened = start_local(&state, 0, |_, _| {}).unwrap();
+        let opened = start_local(&state, 0, || {}, |_, _| {}).unwrap();
         let mut rt = state.runtime();
         assert!(rt.settle(&state, Ok(opened.clone())).is_some());
         assert_eq!(rt.phase, Phase::Connected);
@@ -1055,6 +1180,131 @@ mod tests {
         assert!(rt.settle(&state, Ok(opened)).is_none());
         assert_eq!(rt.phase, Phase::Failed);
         assert!(rt.message.contains("stopped") && rt.local.is_none());
+    }
+
+    #[cfg(unix)]
+    const LONG: Duration = Duration::from_secs(20);
+
+    #[cfg(unix)]
+    fn log(dir: &crate::files::tests::TempDir) -> String {
+        std::fs::read_to_string(dir.0.join("data/app.log")).unwrap_or_default()
+    }
+
+    /// Whether the process a script named as "child 123" still runs.
+    #[cfg(unix)]
+    fn child_runs(dir: &crate::files::tests::TempDir) -> bool {
+        let log = log(dir);
+        let pid = log.lines().find_map(|l| l.strip_prefix("child ")).unwrap();
+        let ps = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_is_done_before_the_server_is_asked_for() {
+        let dir = crate::files::tests::TempDir::new();
+        // It leaves a program behind that will not go when asked, and which must
+        // not be there beside the server.
+        let step = "(trap '' TERM; while :; do sleep 0.05; done) & echo child $!; \
+                    sleep 0.3; echo made > made; echo ready";
+        let state = with_step(&dir, "echo serving; exec sleep 600", Some((step, LONG)));
+        let said = Mutex::new(Vec::new());
+        let show = || said.lock().unwrap().push(state.runtime().message.clone());
+        let opened = start_local(&state, 0, show, |_, _| {});
+        let left = child_runs(&dir);
+        soon("the server runs", || log(&dir).contains("serving"));
+        let alive = state.runtime().local.clone().unwrap().ended().is_none();
+        let note = std::fs::read_to_string(dir.0.join("config/local-server.json")).unwrap();
+        state.runtime().stop_for_quit(&state.life);
+        state.wait_for_stops();
+
+        assert_eq!(opened.unwrap().1, "/made");
+        assert!(alive && !left);
+        let log = log(&dir);
+        assert!(log.find("ready") < log.find("serving"), "{log}");
+        assert!(note.contains("\"preparing\": false"), "{note}");
+        assert_eq!(
+            said.into_inner().unwrap(),
+            ["Getting Test ready…", "Starting Test…"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_that_fails_is_shown_with_the_log_and_no_server_starts() {
+        let dir = crate::files::tests::TempDir::new();
+        let step = Some(("echo no such table; exit 3", LONG));
+        let state = with_step(&dir, "echo serving; exec sleep 600", step);
+        let failed = start_local(&state, 0, || {}, |_, _| {});
+        assert!(state.runtime().settle(&state, failed).is_none());
+        state.wait_for_stops();
+        let rt = state.runtime();
+        assert_eq!(rt.phase, Phase::Failed);
+        assert_eq!(
+            rt.message,
+            format!(
+                "Could not get Test ready (exit status: 3). See {}.",
+                dir.0.join("data/app.log").display()
+            )
+        );
+        assert!(rt.local.is_none() && !log(&dir).contains("serving"));
+        assert!(log(&dir).contains("no such table"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_step_has_its_own_time_and_is_stopped_with_what_it_started() {
+        let dir = crate::files::tests::TempDir::new();
+        let step = "sleep 600 & echo child $!; wait";
+        let step = Some((step, Duration::from_secs(1)));
+        let state = with_step(&dir, "echo serving", step);
+        let failed = start_local(&state, 0, || {}, |_, _| {});
+        assert!(state.runtime().settle(&state, failed).is_none());
+        state.wait_for_stops();
+        let message = state.runtime().message.clone();
+        assert!(
+            message.contains("took longer than 1 seconds, so it was stopped. See /"),
+            "{message}"
+        );
+        assert!(!child_runs(&dir) && !log(&dir).contains("serving"));
+        assert!(state
+            .life
+            .stop_leftover(state.fixed.server.stop_method())
+            .is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_or_a_switch_stops_a_step() {
+        let dir = crate::files::tests::TempDir::new();
+        let step = "sleep 600 & echo child $!; echo up; wait";
+        let state = with_step(&dir, "echo serving", Some((step, LONG * 10)));
+        let begun = Instant::now();
+        let other = state.clone();
+        let start = thread::spawn(move || start_local(&other, 0, || {}, |_, _| {}));
+        soon("the step runs", || log(&dir).contains("up"));
+        // A second copy of the app does not start one beside it.
+        let second = with_step(&dir, "echo serving", Some(("echo second", LONG)));
+        let refused = start_local(&second, 0, || {}, |_, _| {}).unwrap_err();
+        state.runtime().cancel_pending(&state.life);
+        state.wait_for_stops();
+        assert_eq!(start.join().unwrap().unwrap_err(), "Cancelled.");
+        assert!(begun.elapsed() < LONG);
+        assert!(refused.contains("already open"), "{refused}");
+        assert!(!child_runs(&dir));
+        let log = log(&dir);
+        assert!(!log.contains("serving") && !log.contains("second"), "{log}");
+    }
+
+    #[test]
+    fn a_time_limit_is_said_in_minutes_where_it_is_whole_ones() {
+        for (secs, said) in [(60, "60 seconds"), (90, "90 seconds"), (600, "10 minutes")] {
+            assert_eq!(spoken(Duration::from_secs(secs)), said);
+        }
     }
 
     fn answer_once(reply: &'static [u8]) -> (u16, thread::JoinHandle<String>) {
