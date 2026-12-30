@@ -321,7 +321,7 @@ fn run_menu(d: &Driver) -> Result<(), String> {
     d.js("location.href = '/second?x=1'; 0");
     d.holds("a second page is shown", "location.pathname === '/second'")?;
     open_form(d)?;
-    screenshot("GOC_EXAMPLE_SCREENSHOT");
+    screenshot(d, "GOC_EXAMPLE_SCREENSHOT");
     d.until(
         "in the app's words",
         "['app-form-title', 'app-form-text', 'btn-app-form-submit', 'btn-app-form-close', 'app-form-fields'].map(id => document.getElementById(id).textContent).join('|')",
@@ -499,10 +499,14 @@ fn powershell() -> std::process::Command {
 }
 
 /// A picture of the screen, for a person to look at, if CI names a file for it.
-fn screenshot(name: &str) {
+fn screenshot(d: &Driver, name: &str) {
     let Some(file) = std::env::var_os(name) else {
         return;
     };
+    // CI's Windows has a console of its own open, which can be in front.
+    let window = d.app.get_webview_window("main");
+    let on_top = |on| window.iter().for_each(|w| drop(w.set_always_on_top(on)));
+    on_top(true);
     // The first view of a run is drawn seconds late on a virtual screen.
     thread::sleep(Duration::from_secs(5));
     let mut command = if cfg!(target_os = "macos") {
@@ -519,6 +523,7 @@ fn screenshot(name: &str) {
         command
     };
     println!("smoke: screenshot: {:?}", command.status());
+    on_top(false);
 }
 
 /// Sends `sent`, a serial and the answers, as the page would, and expects to be
@@ -592,7 +597,7 @@ fn run_prepare(d: &Driver) -> Result<&'static str, String> {
         "in its own words, with where the log is",
         "The example's data is from a newer version. Install that one, then press Retry.",
     )?;
-    screenshot("GOC_EXAMPLE_STEP_SCREENSHOT");
+    screenshot(d, "GOC_EXAMPLE_STEP_SCREENSHOT");
     let markup = "<b>Not</b> <a href=\"https://example.org\">a link</a>";
     fail_with(markup)?;
     shows("as text, whatever it is", markup)?;
