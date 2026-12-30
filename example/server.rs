@@ -152,9 +152,9 @@ fn main() {
             // For the smoke test: files to save.
             "/save" => save_as(&mut stream, "goc example v1.2.pdf", 0, false),
             "/save-slowly?1" | "/save-slowly?2" => {
-                save_as(&mut stream, "goc example at once.csv", 3, false)
+                save_as(&mut stream, "goc example at once.csv", 6, false)
             }
-            "/save-broken" => save_as(&mut stream, "goc example contacts &amp; notes.csv", 4, true),
+            "/save-broken" => save_as(&mut stream, "goc example contacts & notes.csv", 4, true),
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

@@ -555,6 +555,16 @@ fn eventually(what: &str, is: impl Fn() -> bool) -> Result<(), String> {
     Ok(())
 }
 
+/// Some versions of WebKit on Linux put a line in place of each space.
+fn download_name(file: &std::path::Path) -> String {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    if cfg!(target_os = "linux") {
+        name.replace('_', " ")
+    } else {
+        name.into()
+    }
+}
+
 /// The person's folder, and the files the downloads here make in it.
 fn download_files(d: &Driver) -> Result<Vec<std::path::PathBuf>, String> {
     let home = d.app.path().home_dir().map_err(|e| e.to_string())?;
@@ -566,10 +576,7 @@ fn download_files(d: &Driver) -> Result<Vec<std::path::PathBuf>, String> {
         .flatten()
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            name.starts_with("goc example ")
-        })
+        .filter(|path| download_name(path).starts_with("goc example "))
         .collect();
     files.sort();
     Ok(files)
@@ -582,28 +589,39 @@ fn click_download(d: &Driver, path: &str) -> Result<(), String> {
         "window.__link = document.createElement('a'); __link.href = '{path}'; __link.download = ''; document.body.append(__link); 0"
     ));
     #[cfg(windows)]
-    press_link(d);
+    return press_link(d);
     #[cfg(not(windows))]
-    d.js("__link.click(); 0");
-    Ok(())
+    {
+        d.js("__link.click(); 0");
+        Ok(())
+    }
 }
 
 /// WebView2 asks before it saves a second file that no person asked for, so
-/// here the key is really pressed.
+/// here the key is really pressed. Explorer, showing the last download, can come
+/// to the front just then and get the key instead: then it is pressed again.
 #[cfg(windows)]
-fn press_link(d: &Driver) {
+fn press_link(d: &Driver) -> Result<(), String> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         keybd_event, KEYEVENTF_KEYUP, VK_RETURN,
     };
-    if let Some(win) = d.app.get_webview_window("main") {
-        let _ = win.set_focus();
-        let _ = AsRef::<tauri::Webview>::as_ref(&win).set_focus();
+    d.js("window.__pressed = false; __link.addEventListener('click', () => { window.__pressed = true; }); 0");
+    for _ in 0..10 {
+        if let Some(win) = d.app.get_webview_window("main") {
+            let _ = win.set_focus();
+            let _ = AsRef::<tauri::Webview>::as_ref(&win).set_focus();
+        }
+        d.js("__link.focus(); 0");
+        thread::sleep(Duration::from_millis(500));
+        for how in [0, KEYEVENTF_KEYUP] {
+            unsafe { keybd_event(VK_RETURN as u8, 0, how, 0) };
+        }
+        thread::sleep(Duration::from_millis(500));
+        if d.js("window.__pressed") == true {
+            return Ok(());
+        }
     }
-    d.js("__link.focus(); 0");
-    thread::sleep(Duration::from_millis(500));
-    for how in [0, KEYEVENTF_KEYUP] {
-        unsafe { keybd_event(VK_RETURN as u8, 0, how, 0) };
-    }
+    Err("the link could not be pressed".into())
 }
 
 /// Where downloads go, what they are called there, and what is said when one
@@ -617,7 +635,7 @@ fn downloads(d: &Driver) -> Result<(), String> {
         let files = download_files(d).unwrap_or_default();
         files.len() == names.len()
             && files.iter().zip(names).all(|(file, name)| {
-                file.ends_with(name)
+                download_name(file) == *name
                     && std::fs::read_to_string(file).ok().as_deref() == Some("a file")
             })
     };
@@ -709,9 +727,11 @@ fn failed_downloads(d: &Driver) -> Result<(), String> {
     if log.matches("a download could not be saved to").count() != 2 || log.contains("notes") {
         return Err("the log does not say, without a name, that two failed".into());
     }
-    let left = download_files(d)?;
-    if left != kept {
-        println!("smoke: what failed left {:?}", left.last());
+    let mut left = download_files(d)?;
+    left.retain(|file| !kept.contains(file));
+    for file in &left {
+        let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(0);
+        println!("smoke: what failed left {file:?}, {size} bytes");
     }
     Ok(())
 }
@@ -816,9 +836,9 @@ fn boxes(_: &Driver) -> usize {
 
 #[cfg(windows)]
 fn close_box(_: &Driver) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, IDOK, WM_COMMAND};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
     for window in box_windows() {
-        unsafe { PostMessageW(window, WM_COMMAND, IDOK as usize, 0) };
+        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
     }
 }
 
