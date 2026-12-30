@@ -75,7 +75,9 @@ what it leaves behind through its process group.
   note that down, or if only something the server started is left, the window
   says what still runs and on which port, and nothing is touched. If the command
   is a script that becomes another program, `Launch::program` says what a person
-  will find in the list of processes.
+  will find in the list of processes. On a file system without
+  file locks, as some network folders are, the local workspace does not start
+  and the window says which file could not be locked.
 - **One copy** runs at a time; a second launch shows the first one's window. If
   the first is quitting, it starts again when it is done. Should two run after
   all, `app.lock` in the data folder lets only one use the local workspace.

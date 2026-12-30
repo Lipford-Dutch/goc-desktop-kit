@@ -1207,19 +1207,27 @@ mod tests {
             assert!(server.wait(LONG));
         }
 
-        /// Fails if `pid` still runs. One that has ended keeps its number until
-        /// its parent has taken note, which for an orphan is the system: it
-        /// still answers a signal then, but its state is Z.
+        /// Fails if `pid` still runs. One that was killed may take a moment to
+        /// go (macOS shows it in state E), and keeps its number until its
+        /// parent has taken note, which for an orphan is the system: it still
+        /// answers a signal then, but its state is Z.
         fn assert_ended(pid: &str) {
-            let ps = Command::new("ps")
-                .args(["-o", "stat=", "-p", pid])
-                .output()
-                .unwrap();
-            let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
-            assert!(
-                state.is_empty() || state.starts_with('Z'),
-                "{pid} is still running, in state {state}"
-            );
+            let since = Instant::now();
+            loop {
+                let ps = Command::new("ps")
+                    .args(["-o", "stat=", "-p", pid])
+                    .output()
+                    .unwrap();
+                let state = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+                if state.is_empty() || state.starts_with('Z') {
+                    return;
+                }
+                assert!(
+                    since.elapsed() < Duration::from_secs(2),
+                    "{pid} is still running, in state {state}"
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
         }
 
         #[test]
