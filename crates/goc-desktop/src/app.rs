@@ -872,6 +872,7 @@ impl AppState {
     }
 
     fn show_view(&self, handle: &AppHandle, view: &str) {
+        leave_page(handle);
         let mut url = self.fixed.launcher.clone();
         url.set_query(Some(&format!("view={view}")));
         if let Some(win) = main_window(handle) {
@@ -1068,7 +1069,11 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
             }
             goes == Goes::Here
         })
-        .on_page_load(move |_, page| for_page.runtime().page_changed(page.url()))
+        .on_page_load(move |_, page| {
+            for_page.runtime().page_changed(page.url());
+            #[cfg(target_os = "macos")]
+            crate::mac_questions::arrived();
+        })
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
                 Goes::Here => show_server(&handle, &for_new, &url),

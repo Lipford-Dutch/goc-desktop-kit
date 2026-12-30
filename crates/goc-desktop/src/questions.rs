@@ -10,43 +10,90 @@ use url::Url;
 const TEXT_SHOWN: usize = 600;
 const LINES_SHOWN: usize = 6;
 
-/// So many times "no" in a row, each question asked within `AGAIN` of the last
-/// "no", and the page is not listened to for `QUIET`.
-const TIMES: u32 = 3;
-const AGAIN: Duration = Duration::from_secs(2);
+/// So many times "no", or so many messages, in one go, and the page is stopped.
+/// Things are in one go when each comes within `AGAIN` of the last one's end: a
+/// page does that by itself, a person who clicks in it does not.
+const REFUSED: u32 = 3;
+const TOLD: u32 = 10;
+const AGAIN: Duration = Duration::from_millis(500);
+/// For how long it is stopped once the person has read `STOPPED`, which says it.
 const QUIET: Duration = Duration::from_secs(30);
 
-/// Keeps a page from asking for ever.
+/// What the person is told when a page is stopped: from then on its questions
+/// are answered with "no" and nobody sees them.
+pub const STOPPED: &str = "This page showed too many messages in a row. For the next 30 seconds \
+     it cannot show any, and its questions are answered with Cancel. After that it can ask again.";
+
+/// How something on the window ended.
+#[derive(Clone, Copy, PartialEq)]
+pub enum End {
+    Yes,
+    No,
+    /// An `alert`, which has no answer.
+    Read,
+}
+
+/// Keeps a page from asking for ever. It counts for one server: what a page of
+/// another did says nothing about this one's.
 #[derive(Default)]
 pub struct Patience {
-    refused_at: Option<Instant>,
+    server: String,
+    ended: Option<Instant>,
     refused: u32,
-    quiet_until: Option<Instant>,
+    told: u32,
+    stopped: Option<Stopped>,
+}
+
+enum Stopped {
+    /// The person is being told.
+    Said,
+    Until(Instant),
 }
 
 impl Patience {
-    /// Whether a question asked at `now` may be shown.
-    pub fn may_ask(&mut self, now: Instant) -> bool {
-        if self.quiet_until.is_some_and(|until| now < until) {
-            return false;
+    /// Whether something that a page of `server` asks at `now` may be shown.
+    pub fn may_ask(&mut self, server: &str, now: Instant) -> bool {
+        if self.server != server {
+            *self = Self {
+                server: server.into(),
+                ..Self::default()
+            };
         }
-        self.quiet_until = None;
-        if !self.refused_at.is_some_and(|at| now - at < AGAIN) {
-            self.refused = 0;
+        match self.stopped {
+            Some(Stopped::Said) => return false,
+            Some(Stopped::Until(until)) if now < until => return false,
+            _ => self.stopped = None,
+        }
+        if !self.ended.is_some_and(|at| now - at < AGAIN) {
+            (self.refused, self.told) = (0, 0);
         }
         true
     }
 
-    /// True if the page is not listened to from now on.
-    pub fn answered(&mut self, yes: bool, now: Instant) -> bool {
-        self.refused = if yes { 0 } else { self.refused + 1 };
-        self.refused_at = Some(now);
-        if self.refused < TIMES {
-            return false;
+    /// True if the page is stopped now. The person is to be told `STOPPED`.
+    pub fn ended(&mut self, end: End, now: Instant) -> bool {
+        self.ended = Some(now);
+        match end {
+            End::Yes => self.refused = 0,
+            End::No => self.refused += 1,
+            End::Read => self.told += 1,
         }
-        self.refused = 0;
-        self.quiet_until = Some(now + QUIET);
-        true
+        let stop = self.refused >= REFUSED || self.told >= TOLD;
+        if stop {
+            self.stopped = Some(Stopped::Said);
+        }
+        stop
+    }
+
+    /// The person has read that the page is stopped.
+    pub fn was_said(&mut self, now: Instant) {
+        self.stopped = Some(Stopped::Until(now + QUIET));
+        self.ended = None;
+    }
+
+    /// The person was not told, or may not have read it: nothing is held back.
+    pub fn forget(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -57,7 +104,7 @@ pub fn text(message: &str) -> String {
     let lines: Vec<String> = message
         .trim()
         .splitn(LINES_SHOWN, '\n')
-        .map(|line| shown(&line.replace('\n', " "), usize::MAX))
+        .map(|line| shown(&line.replace(['\n', '\t'], " "), usize::MAX))
         .collect();
     let text = lines.join("\n");
     if text.chars().count() <= TEXT_SHOWN {
@@ -88,38 +135,91 @@ pub fn is_on_server(scheme: &str, host: &str, port: isize, active_origin: Option
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_page_that_goes_on_asking_is_not_listened_to_for_a_while() {
-        let (start, second) = (Instant::now(), Duration::from_secs(1));
-        let mut patience = Patience::default();
-        for i in 0..2 {
-            assert!(patience.may_ask(start + second * i));
-            assert!(!patience.answered(false, start + second * i));
+    const HERE: &str = "http://127.0.0.1:4000";
+    const SOON: Duration = Duration::from_millis(400);
+
+    /// How many of `ends`, `apart` from each other, are shown before the page is
+    /// stopped, and when the last one ended.
+    fn shown_of(
+        patience: &mut Patience,
+        start: Instant,
+        apart: Duration,
+        ends: &[End],
+    ) -> (usize, Instant) {
+        let mut now = start;
+        for (i, end) in ends.iter().enumerate() {
+            if !patience.may_ask(HERE, now) {
+                return (i, now);
+            }
+            patience.ended(*end, now);
+            now += apart;
         }
-        assert!(patience.may_ask(start + second * 2));
-        assert!(patience.answered(false, start + second * 2));
-        assert!(!patience.may_ask(start + second * 3));
-        assert!(!patience.may_ask(start + second * 31));
-        assert!(patience.may_ask(start + second * 32));
-        assert!(!patience.answered(false, start + second * 32));
+        (ends.len(), now)
     }
 
     #[test]
-    fn a_person_may_say_no_as_often_as_they_like() {
-        let start = Instant::now();
+    fn a_page_that_goes_on_asking_is_stopped_after_the_person_was_told() {
+        for (end, times) in [(End::No, 3), (End::Read, 10)] {
+            let mut patience = Patience::default();
+            let (shown, now) = shown_of(&mut patience, Instant::now(), SOON, &[end; 20]);
+            assert_eq!(shown, times);
+            // However long that is on the window, and then for half a minute.
+            let read = now + QUIET * 10;
+            assert!(!patience.may_ask(HERE, read));
+            patience.was_said(read);
+            assert!(!patience.may_ask(HERE, read + QUIET - SOON));
+            assert!(patience.may_ask(HERE, read + QUIET));
+            assert!(!patience.ended(end, read + QUIET));
+        }
+        assert!(STOPPED.contains(&format!("{} seconds", QUIET.as_secs())));
+    }
+
+    #[test]
+    fn a_page_that_asks_and_tells_by_turns_is_stopped_too() {
         let mut patience = Patience::default();
-        for i in 0..20 {
-            let now = start + AGAIN * i;
-            assert!(patience.may_ask(now) && !patience.answered(false, now));
+        let turns = [End::No, End::Read].repeat(10);
+        assert_eq!(shown_of(&mut patience, Instant::now(), SOON, &turns).0, 5);
+        // A "yes" is an answer the page may go on from, but not with messages for
+        // ever.
+        let mut patience = Patience::default();
+        let turns = [End::Yes, End::Read].repeat(20);
+        assert_eq!(shown_of(&mut patience, Instant::now(), SOON, &turns).0, 20);
+        let mut patience = Patience::default();
+        let turns = [End::No, End::No, End::Yes].repeat(10);
+        assert_eq!(shown_of(&mut patience, Instant::now(), SOON, &turns).0, 30);
+    }
+
+    #[test]
+    fn a_person_is_never_stopped() {
+        // Delete, Cancel, "Nothing was deleted", and again.
+        for turns in [vec![End::No; 30], [End::No, End::Read].repeat(15)] {
+            let mut patience = Patience::default();
+            let shown = shown_of(&mut patience, Instant::now(), AGAIN, &turns).0;
+            assert_eq!(shown, 30);
         }
-        // And a "yes" starts the count again.
-        for (i, yes) in [false, false, true, false, false, true]
-            .into_iter()
-            .enumerate()
-        {
-            let now = start + AGAIN * 20 + Duration::from_millis(100) * i as u32;
-            assert!(patience.may_ask(now) && !patience.answered(yes, now));
+        // The message comes at once, and the next click as fast as one can.
+        let (mut patience, mut now) = (Patience::default(), Instant::now());
+        for _ in 0..20 {
+            for (end, later) in [(End::No, Duration::ZERO), (End::Read, AGAIN)] {
+                assert!(patience.may_ask(HERE, now));
+                assert!(!patience.ended(end, now));
+                now += later;
+            }
         }
+    }
+
+    #[test]
+    fn a_stopped_page_stops_no_other_server() {
+        let mut patience = Patience::default();
+        let now = shown_of(&mut patience, Instant::now(), SOON, &[End::No; 9]).1;
+        patience.was_said(now);
+        assert!(!patience.may_ask(HERE, now));
+        assert!(patience.may_ask("https://crm.example.com", now));
+        // Nor does it if the person could not read why.
+        let mut patience = Patience::default();
+        let now = shown_of(&mut patience, Instant::now(), SOON, &[End::No; 9]).1;
+        patience.forget();
+        assert!(patience.may_ask(HERE, now));
     }
 
     #[test]
@@ -129,7 +229,7 @@ mod tests {
             text("Delete?\r\n\r\nIt is gone then.\n"),
             "Delete?\n\nIt is gone then."
         );
-        assert_eq!(text("a\0b\u{202e}c\td"), "a\u{fffd}b\u{fffd}c\u{fffd}d");
+        assert_eq!(text("a\0b\u{202e}c\td"), "a\u{fffd}b\u{fffd}c d");
         assert_eq!(text("1\n2\n3\n4\n5\n6\n7\n8"), "1\n2\n3\n4\n5\n6 7 8");
         assert_eq!(text(""), "");
         let long = text(&format!("start\n{}\nend", "x".repeat(5000)));

@@ -1039,26 +1039,30 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
     );
     said(d, "a frame is told no", "false")?;
 
-    // Asked again at once, as a page does that will not take a no.
-    thread::sleep(Duration::from_secs(3));
-    d.js("window.__asked = 0; const again = () => { if (window.__asked++ < 9) { confirm('Again?'); setTimeout(again, 0); } }; setTimeout(again, 0); 0");
-    let mut pressed = 0;
-    while d.js("window.__asked") != 10 {
-        if pressed > 9 {
-            return Err("the page is still asking".into());
-        }
-        if boxes(d) == 1 {
-            answer(d, false);
-            pressed += 1;
-        }
-        thread::sleep(Duration::from_millis(300));
+    a_page_asks_and_tells(d)?;
+    five_messages(d)?;
+    question_and_view(d, "the form comes", "view-form", |d| {
+        goc_desktop::Desktop::of(&d.app)
+            .ok_or("no desktop")?
+            .choose_item("name")
+    })?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("the server's page is back", ON_SERVER)?;
+    question_and_view(
+        d,
+        "the list of servers comes",
+        "view-switcher",
+        choose_switch,
+    )?;
+    d.js("document.querySelector('.profile button').click(); 0");
+    d.holds("the server's page is back after that", ON_SERVER)?;
+
+    for (what, asks, name, times) in [
+        ("tells", "alert", "OK", 10),
+        ("asks", "confirm", "Cancel", 3),
+    ] {
+        on_and_on(d, what, asks, name, times)?;
     }
-    if pressed != 3 {
-        return Err(format!(
-            "a page that goes on asking was shown {pressed} times"
-        ));
-    }
-    println!("smoke: a page that goes on asking is told no after three times");
     println!("smoke: waiting until it may ask again");
     thread::sleep(Duration::from_secs(31));
 
@@ -1102,6 +1106,8 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
     // It stops when this lets go of its input.
     let mut server = command(&port).spawn().map_err(|e| e.to_string())?;
     let address = format!("http://127.0.0.1:{port}");
+    // Stopped here, it says nothing about the other one.
+    on_and_on(d, "asks once more", "confirm", "Cancel", 3)?;
     d.js("location.href = 'tauri://localhost/index.html?view=switcher'; 0");
     d.until("the list of servers opens", VIEW, &"view-switcher".into())?;
     d.js(&format!(
@@ -1126,6 +1132,152 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
     d.holds("the local workspace opens again", ON_SERVER)?;
     drop(server.stdin.take());
     server.wait().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A page as many are: it asks, and says so when nothing was done. A person clicks
+/// about once a second, and must see all of it.
+#[cfg(target_os = "macos")]
+fn a_page_asks_and_tells(d: &Driver) -> Result<(), String> {
+    d.js("window.__clicks = 0; window.__delete = () => { const n = ++window.__clicks; if (!confirm(`Delete row ${n}?`)) alert(`Row ${n} was not deleted.`); }; 0");
+    for click in 1..=4 {
+        d.js("setTimeout(window.__delete, 0); 0");
+        press_when(d, &format!("Delete row {click}?"), "Cancel")?;
+        press_when(d, &format!("Row {click} was not deleted."), "OK")?;
+        thread::sleep(Duration::from_millis(700));
+    }
+    println!("smoke: Cancel and the message after it, four times in a row, are all shown");
+    Ok(())
+}
+
+/// Several messages at once, and a question after them.
+#[cfg(target_os = "macos")]
+fn five_messages(d: &Driver) -> Result<(), String> {
+    d.js("window.__said = 'nothing'; setTimeout(() => { for (let i = 1; i < 6; i++) alert(`Row ${i} has no name.`); window.__said = String(confirm('Save the others?')); }, 0); 0");
+    for row in 1..=5 {
+        press_when(d, &format!("Row {row} has no name."), "OK")?;
+    }
+    press_when(d, "Save the others?", "OK")?;
+    said(d, "five messages in a row and a question are shown", "true")
+}
+
+/// The window goes to a view of the shell's while a page asks, which would ask
+/// again at once.
+#[cfg(target_os = "macos")]
+fn question_and_view(
+    d: &Driver,
+    what: &str,
+    view: &str,
+    open: impl FnOnce(&Driver) -> Result<(), String>,
+) -> Result<(), String> {
+    d.js("window.__still = () => { if (!confirm('Still there?')) setTimeout(window.__still, 0); }; setTimeout(window.__still, 0); 0");
+    eventually("a page is asking", || {
+        sheet_says(d).contains("Still there?")
+    })?;
+    let start = Instant::now();
+    open(d)?;
+    d.until(&format!("{what} while a page asks"), VIEW, &view.into())?;
+    if boxes(d) != 0 {
+        return Err("the question is still on the window".into());
+    }
+    let took = start.elapsed().as_millis();
+    println!("smoke: that took {took} ms, and the question is gone");
+    if took > 5000 {
+        return Err("it waited for the question".into());
+    }
+    Ok(())
+}
+
+/// Chooses it in the menu bar, as a person does.
+#[cfg(target_os = "macos")]
+fn choose_switch(d: &Driver) -> Result<(), String> {
+    let (tell, told) = mpsc::channel();
+    d.app
+        .run_on_main_thread(move || {
+            let main = objc2::MainThreadMarker::new().expect("the main thread");
+            let title = objc2_foundation::NSString::from_str(SWITCH);
+            let bar = objc2_app_kit::NSApplication::sharedApplication(main).mainMenu();
+            let menus = bar.map(|bar| bar.itemArray().to_vec()).unwrap_or_default();
+            let found = menus.iter().filter_map(|item| item.submenu()).any(|menu| {
+                let at = menu.indexOfItemWithTitle(&title);
+                if at >= 0 {
+                    menu.performActionForItemAtIndex(at);
+                }
+                at >= 0
+            });
+            let _ = tell.send(found);
+        })
+        .map_err(|e| e.to_string())?;
+    match told.recv_timeout(WAIT) {
+        Ok(true) => Ok(()),
+        _ => Err("no such item in the menu bar".into()),
+    }
+}
+
+/// A page that asks or tells for ever. It is stopped after `times`, the person is
+/// told so, and only then is it answered without them.
+#[cfg(target_os = "macos")]
+fn on_and_on(d: &Driver, what: &str, asks: &str, name: &str, times: u32) -> Result<(), String> {
+    thread::sleep(Duration::from_secs(1));
+    d.js(&format!(
+        "window.__asked = 0; window.__again = () => {{ if (window.__asked++ < 30) {{ {asks}(`Number ${{window.__asked}}.`); setTimeout(window.__again, 0); }} }}; setTimeout(window.__again, 0); 0"
+    ));
+    for i in 1..=times {
+        press_when(d, &format!("Number {i}."), name)?;
+    }
+    eventually("the person is told that the page is stopped", || {
+        sheet_says(d).contains("This page showed too many messages in a row.")
+    })?;
+    if asks == "confirm" {
+        screenshot("GOC_EXAMPLE_STOPPED_SCREENSHOT");
+    }
+    d.until("the page goes on meanwhile", "window.__asked", &31.into())?;
+    press_when(d, "it can ask again.", "OK")?;
+    ask(d, "confirm('Now?')");
+    said(d, "it is told no for a while", "false")?;
+    if boxes(d) != 0 {
+        return Err("something is on the window".into());
+    }
+    println!("smoke: a page that {what} for ever is stopped after {times} times");
+    if asks == "alert" {
+        println!("smoke: waiting until it may tell again");
+        thread::sleep(Duration::from_secs(30));
+    }
+    Ok(())
+}
+
+/// Presses the button once the message on the window says `text`.
+#[cfg(target_os = "macos")]
+fn press_when(d: &Driver, text: &str, name: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sheet_says(d).contains(text) {
+        if Instant::now() > deadline {
+            return Err(format!("not shown: {text} But: {:?}", sheet_says(d)));
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    answer(d, name == "OK");
+    Ok(())
+}
+
+/// All the text of the message on the window.
+#[cfg(target_os = "macos")]
+fn sheet_says(d: &Driver) -> String {
+    fn texts(view: &objc2_app_kit::NSView, found: &mut Vec<String>) {
+        for view in &view.subviews() {
+            if let Some(field) = view.downcast_ref::<objc2_app_kit::NSTextField>() {
+                found.push(field.stringValue().to_string());
+            }
+            texts(&view, found);
+        }
+    }
+    with_sheet(d, |sheet| {
+        let mut found = vec![];
+        if let Some(content) = sheet.and_then(|sheet| sheet.contentView()) {
+            texts(&content, &mut found);
+        }
+        found.join("\n")
+    })
+    .unwrap_or_default()
 }
 
 /// Quits while a page's question is open. `smoke.sh` says how long that may take.

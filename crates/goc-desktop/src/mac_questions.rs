@@ -13,7 +13,7 @@
 //! given twice or never, which [`Answer`] sees to.
 
 use crate::app::{main_window, AppState};
-use crate::questions::{is_on_server, text, Patience};
+use crate::questions::{is_on_server, text, End, Patience, STOPPED};
 use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
@@ -24,7 +24,7 @@ use objc2_web_kit::{WKFrameInfo, WKWebView};
 use std::cell::RefCell;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::OnceLock;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, WebviewWindow};
 
 /// WebKit's answer, given once: with [`Answer::give`], or as "no" when it is let
@@ -47,9 +47,18 @@ impl Drop for Answer {
     }
 }
 
-/// The question on the window.
+/// What is on the window.
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Confirm,
+    Alert,
+    /// The shell's own: the page is stopped.
+    Stopped,
+}
+
 struct Open {
     serial: u64,
+    kind: Kind,
     answer: Answer,
     alert: Retained<NSAlert>,
     window: Retained<NSWindow>,
@@ -60,7 +69,12 @@ struct Questions {
     open: Option<Open>,
     asked: u64,
     patience: Patience,
+    left: Option<Instant>,
 }
+
+/// After the window was sent elsewhere, the old page is told "no" for so long
+/// or until the next one is there. Its next question would keep the window.
+const LEAVING: Duration = Duration::from_secs(1);
 
 thread_local! {
     /// Only the main thread's is used: WebKit and AppKit work on no other.
@@ -157,7 +171,7 @@ extern "C-unwind" fn on_confirm(
 ) {
     let answer = answer.copy();
     let answer = Answer(Some(Box::new(move |yes| answer.call((yes.into(),)))));
-    ask(webview, message, frame, &["OK", "Cancel"], answer);
+    ask(webview, message, frame, Kind::Confirm, answer);
 }
 
 extern "C-unwind" fn on_alert(
@@ -170,67 +184,71 @@ extern "C-unwind" fn on_alert(
 ) {
     let answer = answer.copy();
     let answer = Answer(Some(Box::new(move |_| answer.call(()))));
-    ask(webview, message, frame, &["OK"], answer);
+    ask(webview, message, frame, Kind::Alert, answer);
 }
 
 /// Shows the question if it may be, and answers "no" if not.
-fn ask(
-    webview: &WKWebView,
-    message: &NSString,
-    frame: &WKFrameInfo,
-    buttons: &'static [&'static str],
-    answer: Answer,
-) {
+fn ask(webview: &WKWebView, message: &NSString, frame: &WKFrameInfo, kind: Kind, answer: Answer) {
     // A panic must not go on into WebKit. `answer` is let go of then.
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let (Some(state), Some(main)) = (STATE.get(), MainThreadMarker::new()) else {
-            return;
-        };
-        let Some(title) = title(state, frame) else {
+        let Some((title, server)) = STATE.get().and_then(|state| who(state, frame)) else {
             return;
         };
         // A message of the shell's own is on the window: nobody clicked in the page.
         let Some(window) = webview.window().filter(|w| w.attachedSheet().is_none()) else {
             return;
         };
-        let serial = QUESTIONS.with_borrow_mut(|q| {
-            let may = q.open.is_none() && q.patience.may_ask(Instant::now());
-            q.asked += u64::from(may);
-            may.then_some(q.asked)
+        let may = QUESTIONS.with_borrow_mut(|q| {
+            let now = Instant::now();
+            let leaving = q.left.is_some_and(|at| now - at < LEAVING);
+            q.open.is_none() && !leaving && q.patience.may_ask(&server, now)
         });
-        let Some(serial) = serial else { return };
-
-        let alert = NSAlert::new(main);
-        alert.setMessageText(&NSString::from_str(&title));
-        alert.setInformativeText(&NSString::from_str(&text(&message.to_string())));
-        for button in buttons {
-            alert.addButtonWithTitle(&NSString::from_str(button));
+        if may {
+            show(&window, &title, &text(&message.to_string()), kind, answer);
         }
-        // Without this the Dock and a shutdown cannot quit the app meanwhile.
-        alert
-            .window()
-            .setPreventsApplicationTerminationWhenModal(false);
-        QUESTIONS.with_borrow_mut(|q| {
-            q.open = Some(Open {
-                serial,
-                answer,
-                alert: alert.clone(),
-                window: window.clone(),
-            });
-        });
-        // Returns at once, and calls this when a button was pressed.
-        let pressed = RcBlock::new(move |button: NSModalResponse| {
-            closed(
-                serial,
-                button == NSAlertFirstButtonReturn && buttons.len() > 1,
-            );
-        });
-        alert.beginSheetModalForWindow_completionHandler(&window, Some(&pressed));
     }));
 }
 
-/// Who asks, if it is the page of the server in use and not a frame in it.
-fn title(state: &AppState, frame: &WKFrameInfo) -> Option<String> {
+/// Puts it on the window and returns at once.
+fn show(window: &Retained<NSWindow>, title: &str, text: &str, kind: Kind, answer: Answer) {
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let alert = NSAlert::new(main);
+    alert.setMessageText(&NSString::from_str(title));
+    alert.setInformativeText(&NSString::from_str(text));
+    let buttons: &[&str] = match kind {
+        Kind::Confirm => &["OK", "Cancel"],
+        Kind::Alert | Kind::Stopped => &["OK"],
+    };
+    for button in buttons {
+        alert.addButtonWithTitle(&NSString::from_str(button));
+    }
+    // Without this the Dock and a shutdown cannot quit the app meanwhile.
+    alert
+        .window()
+        .setPreventsApplicationTerminationWhenModal(false);
+    let serial = QUESTIONS.with_borrow_mut(|q| {
+        q.asked += 1;
+        q.open = Some(Open {
+            serial: q.asked,
+            kind,
+            answer,
+            alert: alert.clone(),
+            window: window.clone(),
+        });
+        q.asked
+    });
+    // Called when a button was pressed.
+    let pressed = RcBlock::new(move |button: NSModalResponse| {
+        closed(serial, button == NSAlertFirstButtonReturn);
+    });
+    alert.beginSheetModalForWindow_completionHandler(window, Some(&pressed));
+}
+
+/// Who asks, for the person and as an address, if it is the page of the server
+/// in use and not a frame in it.
+fn who(state: &AppState, frame: &WKFrameInfo) -> Option<(String, String)> {
     let active = state.active_origin().filter(|_| !state.is_quitting())?;
     // SAFETY: WebKit's own objects, on the main thread.
     let (is_main, origin) = unsafe { (frame.isMainFrame(), frame.securityOrigin()) };
@@ -238,29 +256,42 @@ fn title(state: &AppState, frame: &WKFrameInfo) -> Option<String> {
     if !is_main || !is_on_server(&scheme.to_string(), &host.to_string(), port, Some(&active)) {
         return None;
     }
-    Some(if state.shows_local() {
+    let title = if state.shows_local() {
         state.name().into()
     } else {
-        active
-    })
+        active.clone()
+    };
+    Some((title, active))
 }
 
 /// A button was pressed, or the question was taken away.
-fn closed(serial: u64, yes: bool) {
+fn closed(serial: u64, ok: bool) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        let (open, quiet) = QUESTIONS.with_borrow_mut(|q| {
-            // One that was taken away has had its answer.
-            let open = q.open.take_if(|open| open.serial == serial);
-            let quiet = open.is_some() && q.patience.answered(yes, Instant::now());
-            (open, quiet)
-        });
-        if let (true, Some(state)) = (quiet, STATE.get()) {
-            state.log("a page went on asking, so it is told no for a while");
+        // One that was taken away has had its answer.
+        let open = QUESTIONS.with_borrow_mut(|q| q.open.take_if(|open| open.serial == serial));
+        let Some(open) = open else { return };
+        let end = match open.kind {
+            Kind::Confirm if ok => End::Yes,
+            Kind::Confirm => End::No,
+            Kind::Alert => End::Read,
+            Kind::Stopped => {
+                return QUESTIONS.with_borrow_mut(|q| q.patience.was_said(Instant::now()));
+            }
+        };
+        if QUESTIONS.with_borrow_mut(|q| q.patience.ended(end, Instant::now())) {
+            if let Some(state) = STATE.get() {
+                state.log("a page went on asking, so it is told no for a while");
+                show(
+                    &open.window,
+                    state.name(),
+                    STOPPED,
+                    Kind::Stopped,
+                    Answer(None),
+                );
+            }
         }
         // Not while QUESTIONS is held: the page goes on, and may ask again.
-        if let Some(open) = open {
-            open.answer.give(yes);
-        }
+        open.answer.give(end == End::Yes);
     }));
 }
 
@@ -268,7 +299,15 @@ fn closed(serial: u64, yes: bool) {
 /// leaves the page or the app quits. From any thread.
 pub fn leave(handle: &AppHandle) {
     let leave = || {
-        if let Some(open) = QUESTIONS.with_borrow_mut(|q| q.open.take()) {
+        let open = QUESTIONS.with_borrow_mut(|q| {
+            q.left = Some(Instant::now());
+            let open = q.open.take();
+            if open.as_ref().is_some_and(|open| open.kind == Kind::Stopped) {
+                q.patience.forget();
+            }
+            open
+        });
+        if let Some(open) = open {
             open.answer.give(false);
             open.window.endSheet(&open.alert.window());
         }
@@ -278,4 +317,9 @@ pub fn leave(handle: &AppHandle) {
     } else if main_window(handle).is_some() {
         let _ = handle.run_on_main_thread(leave);
     }
+}
+
+/// The window has another page now, which may ask. On the main thread.
+pub fn arrived() {
+    QUESTIONS.with_borrow_mut(|q| q.left = None);
 }
