@@ -60,7 +60,8 @@ what it leaves behind through its process group.
 
 - **It must not close files it does not know**, and so must not restart itself:
   Puma's restart closes them all. A Rails app loads Puma's `tmp_restart` plugin
-  only outside the desktop app.
+  only outside the desktop app. If `config/puma.rb` loads it on a line of its
+  own with no condition, the shell writes a warning in the log at every start.
 - **A program meant to outlive it**, such as a browser, should not get its files,
   and on macOS and Linux needs a session of its own.
 - **What Erlang or Elixir starts, through a port or `os:cmd`,** gets neither the
