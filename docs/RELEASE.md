@@ -99,8 +99,12 @@ workflows. Without it the kit makes the release itself.
 - **The version** in `tauri.conf.json`, `Cargo.toml` and `Cargo.lock` must be
   the same, and must be the tag's.
 - **A release is all four files and their checksums, or none.** A file on a
-  published release is never replaced: the run fails and uploads nothing. A run
-  that broke off can be run again; what it had uploaded is recognised.
+  published release is never replaced: the run fails and uploads nothing. If an
+  upload broke off, use "Re-run failed jobs" on that run: it has the same files,
+  skips those that are up and adds the rest. A new run signs new files, and is
+  refused if one of the names is taken.
+- **A release that is there already** only gets these five files. Its own files,
+  notes, title and "Latest" mark stay as they are.
 - **The checks** open each installer, fail if a program in it links to a library
   that is neither in it nor part of the system, and run the app's boot check
   from it. On macOS that runs with Homebrew's folders unreadable, because a
