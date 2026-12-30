@@ -523,7 +523,8 @@ fn let_quit(win: &tauri::WebviewWindow) {
     if let Ok(window) = win.ns_window() {
         // The window is there: this is the main thread, and `win` was just used.
         let window: &objc2_app_kit::NSWindow = unsafe { &*window.cast() };
-        if let Some(sheet) = window.attachedSheet() {
+        // It waits if a page's question is on the window.
+        for sheet in window.sheets() {
             sheet.setPreventsApplicationTerminationWhenModal(false);
         }
     }
@@ -551,14 +552,15 @@ fn sentence(message: &Message, app: &str, mac: bool) -> String {
     };
     format!(
         "{} could not be saved to your Downloads folder. Check {check}, then try again.{left}",
-        shown(&message.name)
+        shown(&message.name, NAME_SHOWN)
     )
 }
 
-/// A file's name as a message shows it: on one line, as it is typed, and
-/// shortened in the middle. A character that is not drawn, or that turns the
-/// text around, is shown as one that stands for it.
-fn shown(name: &str) -> String {
+/// What a server wrote, such as a file's name, as a message shows it: on one
+/// line, as it is typed, and shortened in the middle to `most`. A character
+/// that is not drawn, or that turns the text around, is shown as one that stands
+/// for it.
+pub fn shown(name: &str, most: usize) -> String {
     let turns = |c| matches!(c, '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
     let visible = |c: char| {
         if c.is_control() || turns(c) {
@@ -568,10 +570,10 @@ fn shown(name: &str) -> String {
         }
     };
     let name: Vec<char> = name.chars().map(visible).collect();
-    if name.len() <= NAME_SHOWN {
+    if name.len() <= most {
         return name.into_iter().collect();
     }
-    let half = NAME_SHOWN / 2;
+    let half = most / 2;
     let (start, end) = (&name[..half], &name[name.len() - (half - 1)..]);
     start.iter().chain(&['…']).chain(end).collect()
 }
@@ -945,10 +947,13 @@ mod tests {
             says(Cause::Disk, false, true),
             "that the disk has room, then try again."
         );
-        assert_eq!(shown("<b>&amp; %s.csv"), "<b>&amp; %s.csv");
-        assert_eq!(shown("a\nb\0\u{202e}c"), "a\u{fffd}b\u{fffd}\u{fffd}c");
+        assert_eq!(shown("<b>&amp; %s.csv", NAME_SHOWN), "<b>&amp; %s.csv");
+        assert_eq!(
+            shown("a\nb\0\u{202e}c", NAME_SHOWN),
+            "a\u{fffd}b\u{fffd}\u{fffd}c"
+        );
         let long = format!("{}é{}.csv", "a".repeat(200), "b".repeat(200));
-        let short = shown(&long);
+        let short = shown(&long, NAME_SHOWN);
         assert_eq!(short.chars().count(), NAME_SHOWN);
         assert!(short.starts_with("aaa") && short.contains("a…b") && short.ends_with("b.csv"));
     }

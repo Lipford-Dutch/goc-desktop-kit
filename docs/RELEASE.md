@@ -80,7 +80,10 @@ archives or `.dSYM` folders deletes them in its stage action, or Apple refuses
 the unsigned programs inside them.
 
 `wait_for_release` is for an app whose release is made by another of its
-workflows. Without it the kit makes the release itself.
+workflows. Without it the kit makes the release itself. **Do not release an app
+that way yet:** if the upload breaks off and the run is repeated, the release
+stays a draft and nobody is told
+([#35](https://github.com/Lipford-Dutch/goc-desktop-kit/issues/35)).
 
 ## What it does
 

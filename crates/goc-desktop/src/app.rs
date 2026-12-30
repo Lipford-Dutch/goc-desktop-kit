@@ -221,6 +221,14 @@ impl AppState {
         self.fixed.name
     }
 
+    /// Whether the window is on the bundled server, not on a saved one.
+    #[cfg(target_os = "macos")]
+    pub fn shows_local(&self) -> bool {
+        let rt = self.runtime();
+        let local = rt.local_port.map(local_origin);
+        local.is_some() && local == rt.active_origin
+    }
+
     pub fn is_quitting(&self) -> bool {
         self.quitting.load(Ordering::SeqCst)
     }
@@ -287,7 +295,14 @@ fn update_title(handle: &AppHandle, state: &AppState, profile: &ServerProfile) {
     }
 }
 
+/// The window leaves its page: a question of that page is answered with "no".
+fn leave_page(_handle: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    crate::mac_questions::leave(_handle);
+}
+
 fn show_server(handle: &AppHandle, state: &AppState, url: &Url) {
+    leave_page(handle);
     state.runtime().showing_server = true;
     if let Some(win) = main_window(handle) {
         let _ = win.navigate(url.clone());
@@ -297,6 +312,7 @@ fn show_server(handle: &AppHandle, state: &AppState, url: &Url) {
 /// Shows the launcher as things are now. It reads the state when it loads, and
 /// is told of a change when it is already there.
 fn show_launcher(handle: &AppHandle, state: &AppState) {
+    leave_page(handle);
     let Some(win) = main_window(handle) else {
         return;
     };
@@ -856,6 +872,7 @@ impl AppState {
     }
 
     fn show_view(&self, handle: &AppHandle, view: &str) {
+        leave_page(handle);
         let mut url = self.fixed.launcher.clone();
         url.set_query(Some(&format!("view={view}")));
         if let Some(win) = main_window(handle) {
@@ -980,6 +997,7 @@ fn begin_quit(handle: &AppHandle, state: &AppState) -> bool {
     if state.quitting.swap(true, Ordering::SeqCst) {
         return false;
     }
+    leave_page(handle);
     state.runtime().stop_for_quit(&state.life);
     if state.life.wait_idle(Duration::ZERO) {
         return false;
@@ -1051,7 +1069,11 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
             }
             goes == Goes::Here
         })
-        .on_page_load(move |_, page| for_page.runtime().page_changed(page.url()))
+        .on_page_load(move |_, page| {
+            for_page.runtime().page_changed(page.url());
+            #[cfg(target_os = "macos")]
+            crate::mac_questions::arrived();
+        })
         .on_new_window(move |url, _| {
             match new_window(&url, for_new.active_origin().as_deref()) {
                 Goes::Here => show_server(&handle, &for_new, &url),
@@ -1081,6 +1103,9 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
         .build()?;
     #[cfg(windows)]
     crate::win_downloads::watch(&window, state)?;
+
+    #[cfg(target_os = "macos")]
+    crate::mac_questions::install(&window, state);
 
     let focused = Arc::clone(&state.focused);
     focused.store(window.is_focused().unwrap_or(false), Ordering::SeqCst);
@@ -1182,6 +1207,7 @@ pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> 
             // and the app ends when this returns.
             RunEvent::Exit => {
                 state.quitting.store(true, Ordering::SeqCst);
+                leave_page(handle);
                 state.runtime().stop_for_quit(&state.life);
                 state.wait_for_stops();
                 if state.reopen.load(Ordering::SeqCst) {
