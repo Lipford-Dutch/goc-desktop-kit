@@ -2,7 +2,7 @@
 //!
 //! wry asks WebView2 to say so, but lets go of the download at once. After a
 //! lost connection WebView2 then tries again by itself, gives up, and nobody is
-//! told. So the shell holds on to each download until it has ended, and hears
+//! told. So the shell holds on to each try until the last has ended, and hears
 //! why it failed too. Where a download goes stays with wry's own handler.
 //!
 //! WebView2 belongs to the thread that draws the window: it is made there, calls
@@ -29,6 +29,8 @@ type Operation = ICoreWebView2DownloadOperation;
 /// One that has not ended, with where it goes.
 struct Live {
     operation: Operation,
+    /// Its earlier tries. If they are let go, WebView2 is silent about this one.
+    earlier: Vec<Operation>,
     url: String,
     file: PathBuf,
 }
@@ -89,20 +91,26 @@ fn started(
     let file = text(|to| unsafe { args.ResultFilePath(to) })?;
     let mut file = PathBuf::from(file);
 
+    let mut earlier = Vec::new();
     // WebView2 tries again: this is a new operation for the same file. The old
     // one never ends, but shows why it was interrupted.
     if reason(&operation) != COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON_NONE {
-        let first = interrupted(&mut lives.borrow_mut(), &url).map(|live| live.file);
-        if let Some(first) = first.filter(|first| state.downloads.goes_on(first, &file)) {
-            let path = HSTRING::from(first.as_path());
-            // SAFETY: as for `Cancel`. WebView2 copies the path.
-            unsafe { args.SetResultFilePath(&path)? };
-            file = first;
+        let first = interrupted(&mut lives.borrow_mut(), &url);
+        if let Some(first) = first {
+            if state.downloads.goes_on(&first.file, &file) {
+                let path = HSTRING::from(first.file.as_path());
+                // SAFETY: as for `Cancel`. WebView2 copies the path.
+                unsafe { args.SetResultFilePath(&path)? };
+                file = first.file;
+            }
+            earlier = first.earlier;
+            earlier.push(first.operation);
         }
     }
 
     lives.borrow_mut().push(Live {
         operation: operation.clone(),
+        earlier,
         url: url.clone(),
         file,
     });
