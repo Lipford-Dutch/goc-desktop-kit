@@ -4,7 +4,9 @@
 //! while it is quitting, `--smoke-prepare` has the step before the server
 //! fail and then take too long, `--smoke-box` quits while a message box is
 //! open, and `--smoke-download` and `--smoke-downloads` while one or three
-//! downloads are under way. CI runs it on macOS, Windows and Linux:
+//! downloads are under way. `--smoke-question` is for macOS alone, where the shell
+//! draws what a page asks: it does the same with a question. CI runs it on macOS,
+//! Windows and Linux:
 //! it is what shows that the page, the commands and the rules in the crate
 //! work inside a real app.
 
@@ -29,6 +31,8 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                     Some("--smoke-box") => run_box,
                     Some("--smoke-download") => |d: &Driver| run_downloads(d, 1),
                     Some("--smoke-downloads") => |d: &Driver| run_downloads(d, 3),
+                    #[cfg(target_os = "macos")]
+                    Some("--smoke-question") => run_question,
                     _ => return,
                 };
             if matches!(event, RunEvent::Ready) {
@@ -45,7 +49,10 @@ pub fn plugin() -> tauri::plugin::TauriPlugin<Wry> {
                         }
                     };
                     #[cfg(target_os = "macos")]
-                    if std::env::args().any(|a| a == "--smoke-box" || a == "--smoke-download") {
+                    #[cfg(target_os = "macos")]
+                    let from_the_dock = ["--smoke-box", "--smoke-download", "--smoke-question"];
+                    #[cfg(target_os = "macos")]
+                    if std::env::args().any(|a| from_the_dock.contains(&a.as_str())) {
                         return quit_from_the_dock(&app);
                     }
                     app.exit(code);
@@ -156,6 +163,7 @@ fn run(d: &Driver) -> Result<&'static str, String> {
 
     run_menu(d)?;
     downloads(d)?;
+    questions(d)?;
 
     // The launcher: the crate's page, with this app's name and colours.
     d.js("location.href = navigator.userAgent.includes('Windows') ? 'http://tauri.localhost/index.html?view=switcher' : 'tauri://localhost/index.html?view=switcher'; 0");
@@ -970,6 +978,161 @@ fn others_file(
     remove_parts(d, kept)
 }
 
+/// Has the page ask, and go on with the answer in `window.__said`.
+fn ask(d: &Driver, question: &str) {
+    d.js(&format!(
+        "window.__said = 'nothing'; setTimeout(() => {{ window.__said = String({question}); }}, 0); 0"
+    ));
+    thread::sleep(Duration::from_secs(1));
+}
+
+/// A page that asks waits for a person, so it answers nothing meanwhile.
+fn is_asked(d: &Driver, what: &str) -> Result<(), String> {
+    if !d.js("window.__said").is_null() {
+        return Err(format!("{what}: {} without asking", d.js("window.__said")));
+    }
+    #[cfg(target_os = "macos")]
+    if boxes(d) != 1 {
+        return Err(format!("{what}: nothing is on the window"));
+    }
+    println!("smoke: {what}");
+    Ok(())
+}
+
+fn said(d: &Driver, what: &str, answer: &str) -> Result<(), String> {
+    d.until(what, "window.__said", &answer.into())
+}
+
+/// The browser's own questions, which a page may need before it deletes
+/// anything.
+fn questions(d: &Driver) -> Result<(), String> {
+    let question =
+        "confirm('Archive 3 contacts?\\n\\nThey can be restored from the <b>Archived</b> list.')";
+    ask(d, question);
+    is_asked(d, "a server's page can ask with confirm")?;
+    screenshot("GOC_EXAMPLE_QUESTION_SCREENSHOT");
+    answer(d, false);
+    said(d, "Cancel is a no", "false")?;
+    ask(d, question);
+    is_asked(d, "it can ask again")?;
+    answer(d, true);
+    said(d, "OK is a yes", "true")?;
+    ask(d, "alert('Saved.')");
+    is_asked(d, "it can tell with alert")?;
+    answer(d, true);
+    said(d, "and goes on after OK", "undefined")?;
+    Ok(())
+}
+
+/// What the shell itself decides, since it draws the question here.
+#[cfg(target_os = "macos")]
+fn mac_questions(d: &Driver) -> Result<(), String> {
+    ask(
+        d,
+        "(() => { const f = document.createElement('iframe'); document.body.append(f); return f.contentWindow.confirm('From a frame'); })()",
+    );
+    said(d, "a frame is told no", "false")?;
+
+    // Asked again at once, as a page does that will not take a no.
+    thread::sleep(Duration::from_secs(3));
+    d.js("window.__asked = 0; const again = () => { if (window.__asked++ < 9) { confirm('Again?'); setTimeout(again, 0); } }; setTimeout(again, 0); 0");
+    let mut pressed = 0;
+    while d.js("window.__asked") != 10 {
+        if pressed > 9 {
+            return Err("the page is still asking".into());
+        }
+        if boxes(d) == 1 {
+            answer(d, false);
+            pressed += 1;
+        }
+        thread::sleep(Duration::from_millis(300));
+    }
+    if pressed != 3 {
+        return Err(format!(
+            "a page that goes on asking was shown {pressed} times"
+        ));
+    }
+    println!("smoke: a page that goes on asking is told no after three times");
+    println!("smoke: waiting until it may ask again");
+    thread::sleep(Duration::from_secs(31));
+
+    // The server goes away meanwhile.
+    ask(d, "confirm('Still there?')");
+    is_asked(d, "it can ask later")?;
+    let port = goc_desktop::Desktop::of(&d.app).and_then(|desktop| desktop.local_port());
+    let mut server = std::net::TcpStream::connect(("127.0.0.1", port.unwrap_or_default()))
+        .map_err(|e| e.to_string())?;
+    std::io::Write::write_all(&mut server, b"GET /crash HTTP/1.1\r\n\r\n")
+        .map_err(|e| e.to_string())?;
+    d.until(
+        "a server that stops takes its question with it",
+        VIEW,
+        &"view-error".into(),
+    )?;
+    if boxes(d) != 0 {
+        return Err("the question is still on the window".into());
+    }
+    d.js("document.getElementById('btn-retry').click(); 0");
+    d.holds("retry starts it again", ON_SERVER)?;
+
+    // A saved server, which is another copy of the example's.
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let second = data.join("second");
+    std::fs::create_dir_all(&second).map_err(|e| e.to_string())?;
+    let program = d.app.path().resource_dir().map_err(|e| e.to_string())?;
+    let program = program.join("resources/bin/goc-example-server");
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|free| free.local_addr())
+        .map_err(|e| e.to_string())?
+        .port()
+        .to_string();
+    let command = |first: &str| {
+        let mut command = std::process::Command::new(&program);
+        command.arg(first).arg(&second);
+        command.stdin(std::process::Stdio::piped());
+        command
+    };
+    command("prepare").status().map_err(|e| e.to_string())?;
+    // It stops when this lets go of its input.
+    let mut server = command(&port).spawn().map_err(|e| e.to_string())?;
+    let address = format!("http://127.0.0.1:{port}");
+    d.js("location.href = 'tauri://localhost/index.html?view=switcher'; 0");
+    d.until("the list of servers opens", VIEW, &"view-switcher".into())?;
+    d.js(&format!(
+        "document.getElementById('btn-add').click();
+         document.getElementById('input-url').value = '{address}';
+         document.getElementById('input-name').value = 'Office';
+         document.getElementById('btn-form-submit').click(); 0"
+    ));
+    d.until("a saved server opens", "location.origin", &address.into())?;
+    ask(d, "confirm('Archive 3 contacts?')");
+    is_asked(d, "its page can ask too")?;
+    screenshot("GOC_EXAMPLE_REMOTE_SCREENSHOT");
+    answer(d, true);
+    said(d, "and gets its answer", "true")?;
+    d.js("location.href = 'tauri://localhost/index.html?view=switcher'; 0");
+    d.until(
+        "the list of servers opens again",
+        VIEW,
+        &"view-switcher".into(),
+    )?;
+    d.js("document.querySelector('.profile button').click(); 0");
+    d.holds("the local workspace opens again", ON_SERVER)?;
+    drop(server.stdin.take());
+    server.wait().map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// Quits while a page's question is open. `smoke.sh` says how long that may take.
+#[cfg(target_os = "macos")]
+fn run_question(d: &Driver) -> Result<&'static str, String> {
+    d.holds("the bundled server is shown", ON_SERVER)?;
+    mac_questions(d)?;
+    ask(d, "confirm('Quit now?')");
+    is_asked(d, "a question is open")?;
+    note_quit(d)?;
+    Ok(PASSED)
+}
+
 /// Quits while a message box is open. `smoke.sh` says how long that may take.
 fn run_box(d: &Driver) -> Result<&'static str, String> {
     d.holds("the bundled server is shown", ON_SERVER)?;
@@ -983,8 +1146,7 @@ fn run_box(d: &Driver) -> Result<&'static str, String> {
     for file in download_files(d)? {
         std::fs::remove_file(file).map_err(|e| e.to_string())?;
     }
-    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())?;
+    note_quit(d)?;
     Ok(PASSED)
 }
 
@@ -1015,9 +1177,65 @@ fn run_downloads(d: &Driver, count: usize) -> Result<&'static str, String> {
         click_download(d, "/save-cut-tag")?;
         asked.recv_timeout(WAIT).map_err(|e| e.to_string())?;
     }
-    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
-    std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())?;
+    note_quit(d)?;
     Ok(PASSED)
+}
+
+fn note_quit(d: &Driver) -> Result<(), String> {
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    std::fs::write(data.join("quit-asked"), "").map_err(|e| e.to_string())
+}
+
+/// Presses OK or Cancel of the page's question. The browser part draws it
+/// inside the window on Linux and Windows, so there it is done with the keys.
+#[cfg(target_os = "linux")]
+fn answer(d: &Driver, yes: bool) {
+    let title = d.app.package_info().name.clone();
+    let found = xdotool(&["search", "--onlyvisible", "--name", &title]);
+    if let Some(id) = found.lines().next() {
+        let key = if yes { "Return" } else { "Escape" };
+        xdotool(&["windowfocus", "--sync", id, "key", key]);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn answer(d: &Driver, yes: bool) {
+    with_sheet(d, move |sheet| {
+        let content = sheet.and_then(|sheet| sheet.contentView());
+        let name = if yes { "OK" } else { "Cancel" };
+        if let Some(button) = content.and_then(|view| button(&view, name)) {
+            unsafe { button.performClick(None) };
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn button(
+    view: &objc2_app_kit::NSView,
+    name: &str,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSButton>> {
+    view.subviews().iter().find_map(|view| {
+        let found = view.downcast_ref::<objc2_app_kit::NSButton>();
+        match found.filter(|b| b.title().to_string() == name) {
+            Some(found) => Some(objc2::Message::retain(found)),
+            None => button(&view, name),
+        }
+    })
+}
+
+#[cfg(windows)]
+fn answer(d: &Driver, yes: bool) {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        keybd_event, KEYEVENTF_KEYUP, VK_ESCAPE, VK_RETURN,
+    };
+    if let Some(win) = d.app.get_webview_window("main") {
+        let _ = win.set_focus();
+    }
+    thread::sleep(Duration::from_millis(500));
+    let key = if yes { VK_RETURN } else { VK_ESCAPE } as u8;
+    for how in [0, KEYEVENTF_KEYUP] {
+        unsafe { keybd_event(key, 0, how, 0) };
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

@@ -47,7 +47,30 @@ windows-sys = { version = "0.61", features = [
 webview2-com = "0.39"
 windows-core = "0.62"
 
-# So that a message on the window does not keep the app from quitting. Tauri has
-# it already.
+# The questions of a server's page, which macOS leaves to the app, and so that
+# a message on the window does not keep the app from quitting. Tauri has them
+# all.
 [target.'cfg(target_os = "macos")'.dependencies]
-objc2-app-kit = { version = "0.3", default-features = false, features = ["NSWindow"] }
+block2 = "0.6"
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+  "block2",
+  "NSAlert",
+  "NSApplication",
+  "NSButton",
+  "NSControl",
+  "NSResponder",
+  "NSView",
+  "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = [
+  "NSArray",
+  "NSString",
+] }
+objc2-web-kit = { version = "0.3", default-features = false, features = [
+  "objc2-app-kit",
+  "WKFrameInfo",
+  "WKSecurityOrigin",
+  "WKUIDelegate",
+  "WKWebView",
+] }

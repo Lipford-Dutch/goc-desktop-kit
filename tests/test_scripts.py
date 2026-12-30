@@ -465,6 +465,7 @@ case "$1" in
     echo '"Nobody"' > "$config/server-profiles.json"; echo 1 > "$data/local-port" ;;
   --smoke-relaunch) printf 'stopping\nstopping\n' >> "$data/example.log" ;;
   --smoke-prepare) touch "$data/prepare-slowly" ;;
+  --smoke-question) printf 'stopping\nstopping\n' >> "$data/example.log"; touch "$data/quit-asked" ;;
   --smoke-box) echo stopping >> "$data/example.log"
     case "${FAIL-}" in
       "box unasked") ;;
@@ -551,8 +552,11 @@ class SharedPackages(unittest.TestCase):
             packages = tomllib.loads((SCRIPTS.parent / lock).read_text())["package"]
             names = [package["name"] for package in packages]
             for name in [
+                "block2",
                 "objc2",
                 "objc2-app-kit",
+                "objc2-foundation",
+                "objc2-web-kit",
                 "webview2-com",
                 "windows-core",
             ]:

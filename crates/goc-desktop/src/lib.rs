@@ -15,9 +15,13 @@ mod downloads;
 mod files;
 mod launcher;
 mod lock;
+#[cfg(target_os = "macos")]
+mod mac_questions;
 mod menu;
 mod navigation;
 mod origin;
+#[cfg(any(target_os = "macos", test))]
+mod questions;
 mod resources;
 mod says;
 mod server;

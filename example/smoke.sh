@@ -122,6 +122,12 @@ downloading() {
 }
 downloading --smoke-download "a download" 1
 downloading --smoke-downloads "three downloads" 3
+stopped=7
+# Only there does the shell draw what a page asks. It also visits another server.
+if [ "$(uname -s)" = Darwin ]; then
+  quits --smoke-question "a page's question open" 10
+  stopped=9
+fi
 
 # On macOS Tauri will not say where the files of an app opened through a
 # symlink are, so from here on it runs that way.
@@ -144,7 +150,7 @@ cat > "$config/server-profiles.json" <<'JSON'
 JSON
 run --smoke-refused "the run with a refused server failed"
 ! running || fail "the server is still running after the second run"
-[ "$(grep -c '^stopping$' "$data/example.log")" -eq 8 ] || fail "closing its input did not stop the server"
+[ "$(grep -c '^stopping$' "$data/example.log")" -eq $((stopped + 1)) ] || fail "closing its input did not stop the server"
 for kept in tray_notice_shown rejected_profiles 'https://127.1'; do
   grep -q "$kept" "$config/server-profiles.json" || fail "$kept was lost from the saved servers"
 done

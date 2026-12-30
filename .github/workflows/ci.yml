@@ -73,6 +73,8 @@ jobs:
         env:
           GOC_EXAMPLE_SCREENSHOT: ${{ runner.temp }}/pictures/form.png
           GOC_EXAMPLE_BOX_SCREENSHOT: ${{ runner.temp }}/pictures/failed-download.png
+          GOC_EXAMPLE_QUESTION_SCREENSHOT: ${{ runner.temp }}/pictures/question.png
+          GOC_EXAMPLE_REMOTE_SCREENSHOT: ${{ runner.temp }}/pictures/question-remote.png
           GOC_EXAMPLE_STEP_SCREENSHOT: ${{ runner.temp }}/pictures/failed-step.png
         run: |
           app=example/src-tauri/target/release/goc-example-desktop

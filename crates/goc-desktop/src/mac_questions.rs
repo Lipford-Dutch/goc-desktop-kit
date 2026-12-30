@@ -1,0 +1,281 @@
+//! `confirm` and `alert` of a server's page, on macOS.
+//!
+//! WebKit draws neither. It asks the web view's `UIDelegate`, and if that has no
+//! method for it, a page is told "no" at once and nothing is shown. The
+//! delegate is wry's, which has no such methods (0.58.2) and no setting for
+//! them. So the shell adds the two methods to wry's class when it has made its
+//! window. All that this takes for granted about wry is in [`install`] and is
+//! looked at there; where it is not so, a page is told "no" as before, and the
+//! log says it. The example's smoke test presses the buttons, so it fails too.
+//!
+//! WebKit's page waits for the answer, not the app's window: the method returns
+//! at once and the answer is given later. WebKit raises an exception if it is
+//! given twice or never, which [`Answer`] sees to.
+
+use crate::app::{main_window, AppState};
+use crate::questions::{is_on_server, text, Patience};
+use block2::{DynBlock, RcBlock};
+use objc2::rc::Retained;
+use objc2::runtime::{AnyClass, AnyObject, Bool, Imp, Sel};
+use objc2::{sel, MainThreadMarker};
+use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSModalResponse, NSWindow};
+use objc2_foundation::NSString;
+use objc2_web_kit::{WKFrameInfo, WKWebView};
+use std::cell::RefCell;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::OnceLock;
+use std::time::Instant;
+use tauri::{AppHandle, WebviewWindow};
+
+/// WebKit's answer, given once: with [`Answer::give`], or as "no" when it is let
+/// go of in any other way.
+struct Answer(Option<Box<dyn FnOnce(bool)>>);
+
+impl Answer {
+    fn give(mut self, yes: bool) {
+        if let Some(give) = self.0.take() {
+            give(yes);
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        if let Some(give) = self.0.take() {
+            give(false);
+        }
+    }
+}
+
+/// The question on the window.
+struct Open {
+    serial: u64,
+    answer: Answer,
+    alert: Retained<NSAlert>,
+    window: Retained<NSWindow>,
+}
+
+#[derive(Default)]
+struct Questions {
+    open: Option<Open>,
+    asked: u64,
+    patience: Patience,
+}
+
+thread_local! {
+    /// Only the main thread's is used: WebKit and AppKit work on no other.
+    static QUESTIONS: RefCell<Questions> = RefCell::default();
+}
+
+/// For the methods, which WebKit calls with nothing of the shell's.
+static STATE: OnceLock<AppState> = OnceLock::new();
+
+/// wry's class is called by its Rust path, its name and wry's version.
+fn is_wrys(class: &str) -> bool {
+    class.starts_with("wry::") && class.contains("::WryWebViewUIDelegate")
+}
+
+/// Both methods, which differ in the block that takes the answer.
+type Method<T> =
+    extern "C-unwind" fn(&AnyObject, Sel, &WKWebView, &NSString, &WKFrameInfo, &DynBlock<T>);
+/// How Objective-C writes the arguments of both methods: nothing is returned;
+/// the delegate, the selector, three objects and a block are given.
+const ARGUMENTS: &std::ffi::CStr = c"v@:@@@@?";
+
+/// Lets the pages in `win` ask. Call it once, when the window has been made.
+pub fn install(win: &WebviewWindow, state: &AppState) {
+    let _ = STATE.set(state.clone());
+    let log = state.clone();
+    let done = win.with_webview(move |webview| {
+        // SAFETY: Tauri runs this on the main thread, and what it calls `inner`
+        // is its live WKWebView.
+        let added = unsafe { add_methods(&*webview.inner().cast::<WKWebView>()) };
+        if let Err(why) = added {
+            log.log(&format!("pages cannot ask with confirm: {why}"));
+        }
+    });
+    if let Err(e) = done {
+        state.log(&format!("pages cannot ask with confirm: {e}"));
+    }
+}
+
+/// # Safety
+/// On the main thread only.
+unsafe fn add_methods(webview: &WKWebView) -> Result<(), String> {
+    let delegate = unsafe { webview.UIDelegate() }.ok_or("the web view has no delegate")?;
+    let object: &AnyObject = (*delegate).as_ref();
+    let class: &AnyClass = object.class();
+    // Another one, such as a class macOS puts in front of it, is not the shell's
+    // to change.
+    if !class.name().to_str().is_ok_and(is_wrys) {
+        return Err(format!("its delegate is a {:?}", class.name()));
+    }
+    let confirm =
+        sel!(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:);
+    let alert =
+        sel!(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:);
+    // A wry that has its own is left to it.
+    if class.responds_to(confirm) || class.responds_to(alert) {
+        return Err("its delegate has methods for that already".into());
+    }
+    let (on_confirm, on_alert) = (
+        on_confirm as Method<dyn Fn(Bool)>,
+        on_alert as Method<dyn Fn()>,
+    );
+    // SAFETY: an Imp stands for a method of any arguments. These two have those
+    // that `ARGUMENTS` says, and that WKUIDelegate documents for their selectors.
+    let (on_confirm, on_alert) = unsafe {
+        (
+            std::mem::transmute::<Method<dyn Fn(Bool)>, Imp>(on_confirm),
+            std::mem::transmute::<Method<dyn Fn()>, Imp>(on_alert),
+        )
+    };
+    let class = std::ptr::from_ref(class).cast_mut();
+    for (name, method) in [(confirm, on_confirm), (alert, on_alert)] {
+        // SAFETY: the class is alive, as its object is, and a class may be given
+        // methods at any time.
+        let added = unsafe { objc2::ffi::class_addMethod(class, name, method, ARGUMENTS.as_ptr()) };
+        if !added.as_bool() {
+            return Err(format!("its delegate did not take {name}"));
+        }
+    }
+    // WebKit notes what a delegate can do when it is set.
+    unsafe {
+        webview.setUIDelegate(None);
+        webview.setUIDelegate(Some(&delegate));
+    }
+    Ok(())
+}
+
+extern "C-unwind" fn on_confirm(
+    _: &AnyObject,
+    _: Sel,
+    webview: &WKWebView,
+    message: &NSString,
+    frame: &WKFrameInfo,
+    answer: &DynBlock<dyn Fn(Bool)>,
+) {
+    let answer = answer.copy();
+    let answer = Answer(Some(Box::new(move |yes| answer.call((yes.into(),)))));
+    ask(webview, message, frame, &["OK", "Cancel"], answer);
+}
+
+extern "C-unwind" fn on_alert(
+    _: &AnyObject,
+    _: Sel,
+    webview: &WKWebView,
+    message: &NSString,
+    frame: &WKFrameInfo,
+    answer: &DynBlock<dyn Fn()>,
+) {
+    let answer = answer.copy();
+    let answer = Answer(Some(Box::new(move |_| answer.call(()))));
+    ask(webview, message, frame, &["OK"], answer);
+}
+
+/// Shows the question if it may be, and answers "no" if not.
+fn ask(
+    webview: &WKWebView,
+    message: &NSString,
+    frame: &WKFrameInfo,
+    buttons: &'static [&'static str],
+    answer: Answer,
+) {
+    // A panic must not go on into WebKit. `answer` is let go of then.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let (Some(state), Some(main)) = (STATE.get(), MainThreadMarker::new()) else {
+            return;
+        };
+        let Some(title) = title(state, frame) else {
+            return;
+        };
+        // A message of the shell's own is on the window: nobody clicked in the page.
+        let Some(window) = webview.window().filter(|w| w.attachedSheet().is_none()) else {
+            return;
+        };
+        let serial = QUESTIONS.with_borrow_mut(|q| {
+            let may = q.open.is_none() && q.patience.may_ask(Instant::now());
+            q.asked += u64::from(may);
+            may.then_some(q.asked)
+        });
+        let Some(serial) = serial else { return };
+
+        let alert = NSAlert::new(main);
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&text(&message.to_string())));
+        for button in buttons {
+            alert.addButtonWithTitle(&NSString::from_str(button));
+        }
+        // Without this the Dock and a shutdown cannot quit the app meanwhile.
+        alert
+            .window()
+            .setPreventsApplicationTerminationWhenModal(false);
+        QUESTIONS.with_borrow_mut(|q| {
+            q.open = Some(Open {
+                serial,
+                answer,
+                alert: alert.clone(),
+                window: window.clone(),
+            });
+        });
+        // Returns at once, and calls this when a button was pressed.
+        let pressed = RcBlock::new(move |button: NSModalResponse| {
+            closed(
+                serial,
+                button == NSAlertFirstButtonReturn && buttons.len() > 1,
+            );
+        });
+        alert.beginSheetModalForWindow_completionHandler(&window, Some(&pressed));
+    }));
+}
+
+/// Who asks, if it is the page of the server in use and not a frame in it.
+fn title(state: &AppState, frame: &WKFrameInfo) -> Option<String> {
+    let active = state.active_origin().filter(|_| !state.is_quitting())?;
+    // SAFETY: WebKit's own objects, on the main thread.
+    let (is_main, origin) = unsafe { (frame.isMainFrame(), frame.securityOrigin()) };
+    let (scheme, host, port) = unsafe { (origin.protocol(), origin.host(), origin.port()) };
+    if !is_main || !is_on_server(&scheme.to_string(), &host.to_string(), port, Some(&active)) {
+        return None;
+    }
+    Some(if state.shows_local() {
+        state.name().into()
+    } else {
+        active
+    })
+}
+
+/// A button was pressed, or the question was taken away.
+fn closed(serial: u64, yes: bool) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let (open, quiet) = QUESTIONS.with_borrow_mut(|q| {
+            // One that was taken away has had its answer.
+            let open = q.open.take_if(|open| open.serial == serial);
+            let quiet = open.is_some() && q.patience.answered(yes, Instant::now());
+            (open, quiet)
+        });
+        if let (true, Some(state)) = (quiet, STATE.get()) {
+            state.log("a page went on asking, so it is told no for a while");
+        }
+        // Not while QUESTIONS is held: the page goes on, and may ask again.
+        if let Some(open) = open {
+            open.answer.give(yes);
+        }
+    }));
+}
+
+/// Answers "no" to what is on the window and takes it away, before the window
+/// leaves the page or the app quits. From any thread.
+pub fn leave(handle: &AppHandle) {
+    let leave = || {
+        if let Some(open) = QUESTIONS.with_borrow_mut(|q| q.open.take()) {
+            open.answer.give(false);
+            open.window.endSheet(&open.alert.window());
+        }
+    };
+    if MainThreadMarker::new().is_some() {
+        leave();
+    } else if main_window(handle).is_some() {
+        let _ = handle.run_on_main_thread(leave);
+    }
+}
