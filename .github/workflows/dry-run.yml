@@ -11,9 +11,14 @@ on:
       - 'scripts/**'
       - 'tests/**'
   workflow_dispatch:
+    inputs:
+      build_only:
+        description: 'Have the caller take the checked uploads without the kit publishing'
+        type: boolean
+        default: false
 
 concurrency:
-  group: dry-run-${{ github.ref }}
+  group: dry-run-${{ github.ref }}-${{ inputs.build_only || false }}
   cancel-in-progress: true
 
 permissions:
@@ -47,8 +52,25 @@ jobs:
       entitlements: example/entitlements.plist
       # Its server is asked to stop by a request. CI tries the other promise.
       server_ends: next-start
-      # An app's come from its changelog.
-      release_notes: |
-        **The example has one page.** It shows what the shell can do.
+      publish: ${{ !inputs.build_only }}
+      release_notes: ${{ !inputs.build_only && 'The example has one page.' || '' }}
 
-        - Nothing of this is ever published.
+  uploads:
+    name: Read the three checked uploads
+    needs: desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require three distinct ids before downloading
+        env:
+          LINUX: ${{ needs.desktop.outputs.linux }}
+          MACOS: ${{ needs.desktop.outputs.macos }}
+          WINDOWS: ${{ needs.desktop.outputs.windows }}
+        run: |
+          for id in "$LINUX" "$MACOS" "$WINDOWS"; do [[ "$id" =~ ^[0-9]+$ ]] || exit 1; done
+          test "$LINUX" != "$MACOS" && test "$LINUX" != "$WINDOWS" && test "$MACOS" != "$WINDOWS"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.desktop.outputs.linux }},${{ needs.desktop.outputs.macos }},${{ needs.desktop.outputs.windows }}
+          path: installers
+      - run: |
+          for os in linux macos windows; do test -d "installers/desktop-$os"; done

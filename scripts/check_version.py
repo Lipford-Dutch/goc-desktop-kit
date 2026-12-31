@@ -6,7 +6,7 @@ Prints for $GITHUB_OUTPUT version=<version> and server=<what the app's server mu
 say>. OWN_SHELL: true if the app says that it does not use the kit's crate, which
 must be so. SERVER_VERSION: what its server says, see SERVER_SAYS. SHA: the commit.
 SERVER_ENDS: what the app promises, see kill_opening.py. NOTES: the text of the
-release, needed unless WAIT is true: then another workflow of the app makes it.
+release, needed when the kit creates it. PUBLISH=false leaves publishing to the app.
 """
 
 import json
@@ -55,7 +55,10 @@ def main(folder, product, label, tag):
         return f"server_version is {says!r}, not one of {', '.join(SERVER_SAYS)}"
     if (ends := os.environ["SERVER_ENDS"]) not in ("with-app", "next-start"):
         return f"server_ends is {ends!r}, not 'with-app' or 'next-start'"
-    if os.environ["WAIT"] != "true" and not os.environ["NOTES"].strip():
+    if os.environ["PUBLISH"] == "false":
+        if os.environ["WAIT"] == "true" or os.environ["NOTES"] or os.environ["RELEASE_WORKFLOW"] != "release.yml":
+            return "With publish: false, omit wait_for_release, release_notes and release_workflow."
+    elif os.environ["WAIT"] != "true" and not os.environ["NOTES"].strip():
         return "release_notes is empty, and the kit makes the release: give it the version's section of the changelog"
     print(f"version={version}")
     print(f"server={SERVER_SAYS[says](label, version, os.environ['SHA'])}")

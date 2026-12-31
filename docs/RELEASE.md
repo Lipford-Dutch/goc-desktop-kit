@@ -1,7 +1,7 @@
 # The release workflow
 
 `.github/workflows/release-desktop.yml` turns one commit of an app into four
-installers and, for a tag, attaches them to its GitHub release. It publishes a
+installers. By default it attaches them to a tagged release. It publishes a
 release that it made itself, and never marks one Latest: a person does.
 
 ## What an app has
@@ -131,10 +131,25 @@ The kit signs what it is given and removes nothing. An app that bundles `.gem`
 archives or `.dSYM` folders deletes them in its stage action, or Apple refuses
 the unsigned programs inside them.
 
-**Who makes the release.** With `wait_for_release` another workflow of the app
-does, and the kit adds its files once that release is public. Without it the kit
-makes the release, and then needs `release_notes`: the text of it, from the app's
-changelog. A job of the app writes that before the kit starts, which is also where
+**Who makes the release.** Set `publish: false` when the app publishes its own
+files. The kit still builds, signs and checks them, even on a tag. It skips both
+Publish and Rehearse publishing. Omit `release_notes`, `wait_for_release` and
+`release_workflow` in this mode. The first job refuses notes, a request to wait
+or a different release workflow.
+
+In either mode a caller whose job is named `desktop` gets three upload IDs in
+`needs.desktop.outputs.linux`, `needs.desktop.outputs.macos` and
+`needs.desktop.outputs.windows`. Linux has both the AppImage and the deb.
+The other two come from the signing jobs. These are the uploads the checks read.
+A final job returns them together only after all four checks succeed, including
+both Windows checks. A failed, cancelled or skipped check leaves all three empty.
+The app's publish job must need `desktop`, require all three IDs and download
+by `artifact-ids`. The app handles its own release notes and rehearsal.
+
+With `publish: true` (the default) and `wait_for_release: true`, another workflow
+of the app creates the release. The kit adds files once it is public.
+With publishing enabled and no wait, the kit makes the release and needs
+`release_notes` from the app's changelog. A job of the app writes that before the kit starts, which is also where
 the app says that the tag is the version in its own code. The job stops if the
 changelog has nothing about the version. In a dry run it gives the text of the
 version it has:
@@ -161,8 +176,10 @@ version it has:
 The first job stops without it, a dry run too. The text can have up to
 100 kB.
 
-**No app may let the kit make its release yet. Until this is gone, set
-`wait_for_release`.** These have never run against a real release, and a dry run
+**Keep publishing in the app until the following checks pass in a private
+scratch repository.** Use `publish: false` to keep the entire upload in the app,
+or `wait_for_release: true` if the kit only adds files to an existing public
+release. These have never run against a real release, and a dry run
 cannot prove them:
 
 - `gh release create --draft`
@@ -180,6 +197,7 @@ cannot prove them:
 | Build (macOS, Windows, Linux) | The app's code and its dependencies | Nothing |
 | Sign (macOS, Windows) | Kit scripts at the pinned commit | The signing secrets |
 | Check (macOS, Windows, Linux) | Kit scripts, the installers, and the app's boot check | Nothing |
+| Return checked uploads | After all four checks | No repository permissions |
 | Rehearse publishing (dry run only) | Kit scripts at the pinned commit | Read access to the app's releases and runs |
 | Publish | Kit scripts at the pinned commit | Write access to the app's releases |
 
@@ -187,7 +205,7 @@ cannot prove them:
   by hand that publishes must be started from the default branch.
 - **No tag is a dry run**: the same jobs, with nothing published. It signs if
   the caller passed the secrets, and otherwise puts "unsigned" in the names. It
-  also rehearses publishing on the app's newest release: it resolves that tag and
+  also rehearses publishing when `publish` is true. It resolves the newest tag and
   runs the publish script, but notes what that would change and does not do it.
   That is played three times: as if the release were not out yet, so the kit makes
   it, or waits for it once if `wait_for_release` is set; with the release's own

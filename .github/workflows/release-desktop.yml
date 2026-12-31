@@ -9,14 +9,24 @@
 # - `check` runs the app's server from the finished installers. No secrets.
 # - `publish` can write to the app's releases. It has no other secret.
 #
-# No app may let the kit make its release yet, only set `wait_for_release`: making
-# one as a draft, uploading to it and publishing it have never run against a real
-# release. docs/RELEASE.md, "Who makes the release", names what is not proven.
+# Apps keep publishing their own releases with `publish: false` or let the kit
+# add files with `wait_for_release`. See "Who makes the release" in docs/RELEASE.md.
 name: Release desktop (reusable)
 
 on:
   workflow_call:
+    outputs:
+      linux:
+        value: ${{ jobs.checked.outputs.linux }}
+      macos:
+        value: ${{ jobs.checked.outputs.macos }}
+      windows:
+        value: ${{ jobs.checked.outputs.windows }}
     inputs:
+      publish:
+        description: 'Let the kit publish on a tag and rehearse on a dry run'
+        default: true
+        type: boolean
       product:
         description: 'productName in tauri.conf.json, which names the .app and the disk image'
         required: true
@@ -46,7 +56,7 @@ on:
         default: with-app
         type: string
       release_notes:
-        description: 'The text of the release, from the app''s changelog. Needed unless wait_for_release is set'
+        description: 'The text of the release, from the app''s changelog. Needed when the kit creates the release'
         default: ''
         type: string
       release_tag:
@@ -157,6 +167,8 @@ jobs:
           OWN_SHELL: ${{ inputs.own_shell }}
           SERVER_VERSION: ${{ inputs.server_version }}
           SERVER_ENDS: ${{ inputs.server_ends }}
+          PUBLISH: ${{ inputs.publish }}
+          RELEASE_WORKFLOW: ${{ inputs.release_workflow }}
           WAIT: ${{ inputs.wait_for_release }}
           NOTES: ${{ inputs.release_notes }}
         run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$LABEL" "$TAG" >> "$GITHUB_OUTPUT"
@@ -188,7 +200,7 @@ jobs:
   rehearse:
     name: Rehearse publishing
     needs: meta
-    if: needs.meta.outputs.tag == ''
+    if: inputs.publish && needs.meta.outputs.tag == ''
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -593,6 +605,26 @@ jobs:
           path: described/
           if-no-files-found: ignore
 
+  # Only after the whole matrix, including both Windows runners. A failed,
+  # cancelled or skipped check leaves all three workflow outputs empty.
+  checked:
+    name: Return checked uploads
+    needs: [build-linux, sign-macos, sign-windows, check]
+    if: success() && needs.check.result == 'success'
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      linux: ${{ needs.build-linux.outputs.artifact }}
+      macos: ${{ needs.sign-macos.outputs.artifact }}
+      windows: ${{ needs.sign-windows.outputs.artifact }}
+    steps:
+      - name: Require all three upload ids
+        env:
+          LINUX: ${{ needs.build-linux.outputs.artifact }}
+          MACOS: ${{ needs.sign-macos.outputs.artifact }}
+          WINDOWS: ${{ needs.sign-windows.outputs.artifact }}
+        run: test -n "$LINUX" && test -n "$MACOS" && test -n "$WINDOWS"
+
   # ---------------------------------------------------------------------------
   # Publishing: a draft until all of it is there and read back
   # ---------------------------------------------------------------------------
@@ -600,7 +632,7 @@ jobs:
   publish:
     name: Publish
     needs: [meta, build-linux, sign-macos, sign-windows, check]
-    if: needs.meta.outputs.tag != ''
+    if: inputs.publish && needs.meta.outputs.tag != ''
     # Two at once could each make a release for the tag.
     concurrency:
       group: goc-desktop-publish-${{ needs.meta.outputs.tag }}
