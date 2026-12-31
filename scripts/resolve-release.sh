@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Decides which commit a run builds, and whether it publishes. Writes sha, tag,
+# Decides which commit and tag a run builds. Writes sha, tag,
 # label and signed to $GITHUB_OUTPUT.
 #
 # A tag that was pushed, or named by hand, is what gets built: never the
@@ -39,7 +39,7 @@ else
 fi
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail "Could not resolve a commit."
 
-echo "Building $label at $sha (signed: $signed, publishes: ${tag:-no})"
+echo "Building $label at $sha (signed: $signed, tag: ${tag:-none})"
 {
   echo "sha=$sha"
   echo "tag=$tag"

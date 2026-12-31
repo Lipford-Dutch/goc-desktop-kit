@@ -829,7 +829,8 @@ class ResolveRelease(unittest.TestCase):
 
 class CheckVersion(unittest.TestCase):
     def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App", crate="goc-desktop",
-              own="false", says="label", ends="with-app", line="\n", wait="false", notes="All of it"):
+              own="false", says="label", ends="with-app", line="\n", wait="false", notes="All of it", publish="true",
+              workflow="release.yml"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tauri.conf.json").write_text(json.dumps({"productName": "App", "version": conf}))
@@ -842,7 +843,7 @@ class CheckVersion(unittest.TestCase):
             run = subprocess.run(
                 [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag or "dev-1", tag],
                 env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SERVER_ENDS": ends, "SHA": "1a2b3c4d" * 5,
-                                  "WAIT": wait, "NOTES": notes},
+                                  "WAIT": wait, "NOTES": notes, "PUBLISH": publish, "RELEASE_WORKFLOW": workflow},
                 capture_output=True, text=True, check=False,
             )
             return run.stdout.strip() if run.returncode == 0 else None
@@ -860,6 +861,15 @@ class CheckVersion(unittest.TestCase):
         ):
             with self.subTest(wrong):
                 self.assertIsNone(self.check(**wrong))
+
+    def test_build_only_accepts_a_tag_but_neither_notes_nor_waiting(self):
+        for tag in ("", "v1.2.3"):
+            with self.subTest(tag=tag):
+                self.assertIsNotNone(self.check(tag=tag, publish="false", notes=""))
+                self.assertIsNone(self.check(tag=tag, publish="false", notes="Notes"))
+                self.assertIsNone(self.check(tag=tag, publish="false", notes="", wait="true"))
+                self.assertIsNone(self.check(tag=tag, publish="false", notes="", workflow="other.yml"))
+        self.assertIsNone(self.check(tag="v1.2.4", publish="false", notes=""))
 
     def test_a_release_that_the_kit_makes_has_notes(self):
         for notes in ("", " \n"):
@@ -1555,10 +1565,29 @@ esac
 
 
 class SameFiles(unittest.TestCase):
+    def setUp(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text()
+        self.call, jobs = workflow.split("\njobs:\n")
+        self.jobs = {j.partition(":")[0]: j for j in re.split(r"^  (?=[a-z-]+:$)", jobs, flags=re.M)}
+
+    def test_build_only_neither_publishes_nor_rehearses(self):
+        self.assertRegex(self.call, r"\n      publish:\n        description: .*\n        default: true\n        type: boolean")
+        self.assertIn("PUBLISH: ${{ inputs.publish }}", self.jobs["meta"])
+        for name, op in (("publish", "!="), ("rehearse", "==")):
+            self.assertIn(f"\n    if: inputs.publish && needs.meta.outputs.tag {op} ''\n", self.jobs[name])
+
+    def test_only_a_successful_check_matrix_hands_back_ids(self):
+        checked = self.jobs["checked"]
+        self.assertIn("\n    needs: [build-linux, sign-macos, sign-windows, check]\n", checked)
+        self.assertIn("\n    if: success() && needs.check.result == 'success'\n", checked)
+        for platform, made in (("linux", "build-linux"), ("macos", "sign-macos"), ("windows", "sign-windows")):
+            self.assertIn(f"      {platform}: ${{{{ needs.{made}.outputs.artifact }}}}", checked)
+            self.assertIn(f"      {platform}:\n        value: ${{{{ jobs.checked.outputs.{platform} }}}}", self.call)
+            self.assertRegex(self.jobs["check"], rf"platform: {platform}, .*made: {made} ")
+
     def test_what_is_checked_is_what_is_published(self):
         """By the upload's id: another upload of the run can have its name."""
-        jobs = re.split(r"^  (?=[a-z-]+:$)", (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text(), flags=re.M)
-        check, publish_job = (next(j for j in jobs if j.startswith(f"{name}:\n")) for name in ("check", "publish"))
+        check, publish_job = self.jobs["check"], self.jobs["publish"]
         checked = set(re.findall(r"made: ([a-z-]+)", check))
         self.assertEqual(checked, set(re.findall(r"needs\.([a-z-]+)\.outputs\.artifact", publish_job)))
         self.assertEqual(len(checked), 3)
