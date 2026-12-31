@@ -8,7 +8,8 @@
 # have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
 # that starts its server from a folder of installed files. SERVER_VERSION: the
 # app's script that prints the version of the server in such a folder. LABEL:
-# what that must be. LOCK: the desktop app's Cargo.lock. ENTITLEMENTS: what its
+# what that must be. LOCK: the desktop app's Cargo.lock. On Linux, what the .deb
+# depends on must be installed: its program is started. ENTITLEMENTS: what its
 # Mac programs must have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
@@ -51,7 +52,10 @@ ask_program() {
   "$checking" || return 0
   if grep -qx 'name = "goc-desktop"' "$LOCK"; then
     local said
-    said="$(timeout 60 "$1" --version | tr -d '\r')" || fail "the program in $2 does not say its version"
+    # macOS has no `timeout`. Windows hands on the output only if it is named.
+    said="$(python3 -c 'import subprocess, sys
+sys.exit(subprocess.run(sys.argv[1:], stdout=sys.stdout, timeout=60).returncode)' "$1" --version | tr -d '\r')" ||
+      fail "the program in $2 does not say its version"
     check_version "$said" "the program in $2"
   fi
 }

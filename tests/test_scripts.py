@@ -205,9 +205,8 @@ class VersionInside(unittest.TestCase):
 
     PROGRAM = """printf '#!/bin/sh\\n[ "$1" = --version ] && echo "${PROGRAM-1.2.3}"\\n' > "%s"; chmod +x "%s" """
     TOOLS = Compare.TOOLS | {
-        "timeout": 'shift; exec "$@"',
         # The checks of links and of entitlements have tests of their own.
-        "python3": f'case "$1" in *list_files.py) exec {sys.executable} "$@" ;; *same_build.py) exit "${{OTHER_BUILD-0}}" ;; esac',
+        "python3": f'case "$1" in *list_files.py) exec {sys.executable} "$@" ;; -c) exec {sys.executable} "$@" ;; *same_build.py) exit "${{OTHER_BUILD-0}}" ;; esac',
         "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr/bin"; ' + PROGRAM % (("$3/usr/bin/app",) * 2)
         + '; elif [ $# -eq 3 ]; then echo "${DEB-1.2.3}"; else echo "Package: app"; fi',
         "hdiutil": """[ "$1" = attach ] || exit 0

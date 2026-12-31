@@ -472,6 +472,11 @@ jobs:
         with:
           name: desktop-${{ matrix.platform }}
           path: dist-desktop
+      - name: Install what the .deb asks for
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get satisfy -y "$(dpkg-deb -f dist-desktop/*.deb Depends)"
       - name: Check the installers
         env:
           VERSION: ${{ needs.meta.outputs.version }}
