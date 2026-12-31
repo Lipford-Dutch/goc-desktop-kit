@@ -100,6 +100,41 @@ thread_local! {
     static QUESTIONS: RefCell<Questions> = RefCell::default();
 }
 
+/// The example watches the delegate on the main thread. A page can go away
+/// before JavaScript can tell the test what answer it got.
+#[cfg(feature = "smoke")]
+pub mod watch {
+    use std::cell::{Cell, RefCell};
+    use std::time::Instant;
+
+    #[derive(Default)]
+    pub struct Trace {
+        pub asked: usize,
+        pub answers: Vec<(usize, bool)>,
+        pub sheets: Vec<Instant>,
+        pub arrivals: usize,
+    }
+
+    thread_local! {
+        pub(super) static PAUSE: Cell<bool> = const { Cell::new(false) };
+        pub(super) static TRACE: RefCell<Trace> = RefCell::default();
+    }
+
+    /// Hold the main thread after the first answer, before navigation can commit.
+    pub fn pause_after_answer() {
+        PAUSE.set(true);
+    }
+
+    pub fn take() -> Trace {
+        TRACE.take()
+    }
+
+    /// Exercise the commit callback with a sheet still open, even on a fast Mac.
+    pub fn commit() {
+        super::arrived();
+    }
+}
+
 /// For the methods, which WebKit calls with nothing of the shell's.
 static STATE: OnceLock<AppState> = OnceLock::new();
 
@@ -188,8 +223,17 @@ extern "C-unwind" fn on_confirm(
     frame: &WKFrameInfo,
     answer: &DynBlock<dyn Fn(Bool)>,
 ) {
+    #[cfg(feature = "smoke")]
+    let number = watch::TRACE.with_borrow_mut(|t| {
+        t.asked += 1;
+        t.asked
+    });
     let answer = answer.copy();
-    let answer = Answer(Some(Box::new(move |yes| answer.call((yes.into(),)))));
+    let answer = Answer(Some(Box::new(move |yes| {
+        #[cfg(feature = "smoke")]
+        watch::TRACE.with_borrow_mut(|t| t.answers.push((number, yes)));
+        answer.call((yes.into(),))
+    })));
     ask(webview, message, frame, Kind::Confirm, answer);
 }
 
@@ -238,6 +282,8 @@ fn show(window: &Retained<NSWindow>, title: &str, text: &str, kind: Kind, answer
     let Some(main) = MainThreadMarker::new() else {
         return;
     };
+    #[cfg(feature = "smoke")]
+    watch::TRACE.with_borrow_mut(|t| t.sheets.push(Instant::now()));
     let alert = NSAlert::new(main);
     alert.setMessageText(&NSString::from_str(title));
     alert.setInformativeText(&NSString::from_str(text));
@@ -333,6 +379,10 @@ pub fn leave(handle: &AppHandle) {
         });
         if let Some(open) = open {
             open.take_away();
+            #[cfg(feature = "smoke")]
+            if watch::PAUSE.replace(false) {
+                std::thread::sleep(Duration::from_secs(11));
+            }
         }
     };
     if MainThreadMarker::new().is_some() {
@@ -345,6 +395,8 @@ pub fn leave(handle: &AppHandle) {
 /// The window has another page now, which may ask. A question that is still open
 /// can only be the old page's. On the main thread.
 pub fn arrived() {
+    #[cfg(feature = "smoke")]
+    watch::TRACE.with_borrow_mut(|t| t.arrivals += 1);
     let open = QUESTIONS.with_borrow_mut(|q| {
         q.left = None;
         // What the shell says itself is not the page's to take away.

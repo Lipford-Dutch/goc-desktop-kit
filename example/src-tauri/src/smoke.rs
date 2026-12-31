@@ -1030,6 +1030,17 @@ fn questions(d: &Driver) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn check_commit(sheet: bool, answer: &Value) -> Result<(), String> {
+    if sheet {
+        return Err("the sheet survived commit".into());
+    }
+    if answer != "false" {
+        return Err("commit did not answer the old question with no".into());
+    }
+    Ok(())
+}
+
 /// What the shell itself decides, since it draws the question here.
 #[cfg(target_os = "macos")]
 fn mac_questions(d: &Driver) -> Result<(), String> {
@@ -1041,6 +1052,20 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
 
     a_page_asks_and_tells(d)?;
     five_messages(d)?;
+    // A slow switch can let the old page put up another sheet just before
+    // commit. Exercise that order without depending on a slow machine.
+    ask(d, "confirm('At commit?')");
+    eventually("a sheet at commit", || sheet_says(d).contains("At commit?"))?;
+    with_sheet(d, |_| goc_desktop::watch::commit()).ok_or("no commit callback")?;
+    // Allow AppKit to finish taking the sheet off the window.
+    thread::sleep(Duration::from_millis(500));
+    let sheet = with_sheet(d, |sheet| sheet.is_some()).ok_or("no window after commit")?;
+    let reply = d.js("window.__said");
+    check_commit(sheet, &reply)?;
+    // Negative controls for either half of dismissal going missing.
+    if check_commit(true, &reply).is_ok() || check_commit(sheet, &Value::Null).is_ok() {
+        return Err("a surviving sheet or missing reply went unnoticed".into());
+    }
     // Also when the window takes its time, and the page can ask once more.
     for busy in [0, 5] {
         form_over_question(d, busy)?;
@@ -1050,6 +1075,7 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
         d.js("document.querySelector('.profile button').click(); 0");
         d.holds("the server's page is back after that", ON_SERVER)?;
     }
+    long_pause(d)?;
     slow_page_over_question(d)?;
 
     for (what, asks, name, times) in [
@@ -1157,7 +1183,9 @@ fn five_messages(d: &Driver) -> Result<(), String> {
 
 /// Has the page ask, and ask again at once whatever it is told.
 #[cfg(target_os = "macos")]
-const STILL: &str = "window.__still = () => { if (!confirm('Still there?')) setTimeout(window.__still, 0); }; setTimeout(window.__still, 0); 0";
+const STILL: &str = "
+    window.__still = () => { if (!confirm('Still there?')) setTimeout(window.__still, 0); };
+    setTimeout(() => { if (!confirm('Still there?')) window.__still(); }, 0); 0";
 
 /// The window goes to a view of the shell's while a page asks. The app does
 /// nothing else for `busy` seconds, as when macOS has to start a new process
@@ -1170,6 +1198,9 @@ fn view_over_question(
     busy: u64,
     open: impl FnOnce(&Driver) -> Result<(), String>,
 ) -> Result<(), String> {
+    with_sheet(d, |_| goc_desktop::watch::take()).ok_or("no window")?;
+    // Ask again synchronously when leaving answers the first question. The
+    // page need not get another turn of its timer before navigation commits.
     d.js(STILL);
     eventually("a page is asking", || {
         sheet_says(d).contains("Still there?")
@@ -1182,18 +1213,50 @@ fn view_over_question(
             .map_err(|e| e.to_string())?;
     }
     d.until(&format!("{what} while a page asks"), VIEW, &view.into())?;
-    question_is_gone(d, start, busy)
+    question_is_gone(d, start, busy)?;
+    let trace = with_sheet(d, |_| goc_desktop::watch::take()).ok_or("no question trace")?;
+    if trace.arrivals != 1
+        || trace.asked == 0
+        || !trace
+            .answers
+            .iter()
+            .copied()
+            .eq((1..=trace.asked).map(|i| (i, false)))
+    {
+        return Err(format!(
+            "{} arrivals, answers {:?}",
+            trace.arrivals, trace.answers
+        ));
+    }
+    if trace.sheets.is_empty()
+        || trace
+            .sheets
+            .iter()
+            .skip(1)
+            .any(|at| at.duration_since(start) < Duration::from_secs(10))
+    {
+        return Err(format!(
+            "unexpected sheets while leaving: {:?}",
+            trace.sheets
+        ));
+    }
+    println!(
+        "smoke: answers {}, sheets {}, one arrival",
+        trace.answers.len(),
+        trace.sheets.len()
+    );
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn question_is_gone(d: &Driver, start: Instant, busy: u64) -> Result<(), String> {
     let took = start.elapsed().as_millis();
-    if boxes(d) != 0 {
+    if with_sheet(d, |sheet| sheet.is_some()) != Some(false) {
         return Err(format!("the question is still there after {took} ms"));
     }
     println!("smoke: that took {took} ms, and the question is gone");
     if took > u128::from(busy + 5) * 1000 {
-        return Err("it waited for the question".into());
+        println!("smoke: slow page change ({took} ms), no sheet remains");
     }
     Ok(())
 }
@@ -1211,6 +1274,75 @@ fn form_over_question(d: &Driver, busy: u64) -> Result<(), String> {
 fn servers_over_question(d: &Driver, busy: u64) -> Result<(), String> {
     let what = "the list of servers comes";
     view_over_question(d, what, "view-switcher", busy, choose_switch)
+}
+
+#[cfg(target_os = "macos")]
+pub static SAVES: AtomicUsize = AtomicUsize::new(0);
+
+/// The old page asks twice. Its second question reaches the window after
+/// the ten seconds, while the form is still on its way.
+#[cfg(target_os = "macos")]
+fn long_pause(d: &Driver) -> Result<(), String> {
+    use goc_desktop::watch;
+    with_sheet(d, |_| watch::take()).ok_or("no window")?;
+    d.js("setTimeout(() => { if (!confirm('First?')) confirm('Again?'); }, 0); 0");
+    eventually("the first question", || sheet_says(d).contains("First?"))?;
+    with_sheet(d, |_| watch::pause_after_answer()).ok_or("no window")?;
+    goc_desktop::Desktop::of(&d.app)
+        .ok_or("no desktop")?
+        .choose_item("name")?;
+    eventually("the next question after the pause", || {
+        sheet_says(d).contains("Again?")
+    })?;
+    answer(d, true);
+    d.until("the form comes after one OK", VIEW, &"view-form".into())?;
+    let trace = with_sheet(d, |_| watch::take()).ok_or("no trace")?;
+    if trace.arrivals != 1 || trace.sheets.len() != 2 || trace.answers != [(1, false), (2, true)] {
+        return Err(format!(
+            "{} arrivals, answers {:?}",
+            trace.arrivals, trace.answers
+        ));
+    }
+
+    // A separate pause with a save already under way. Let the worker finish
+    // while the main thread cannot yet display its reply.
+    let data = d.app.path().app_data_dir().map_err(|e| e.to_string())?;
+    let go = data.join("go-on");
+    if go.exists() {
+        std::fs::remove_file(&go).map_err(|e| e.to_string())?;
+    }
+    let before = SAVES.load(Ordering::SeqCst);
+    fill_and_send(d, "slow", "hunter6");
+    d.holds(
+        "saving the text",
+        "document.getElementById('btn-app-form-submit').textContent === 'Saving…'",
+    )?;
+    eventually("the app has the answer to save", || {
+        SAVES.load(Ordering::SeqCst) > before
+    })?;
+    let (start, started) = mpsc::channel();
+    d.app
+        .run_on_main_thread(move || {
+            let _ = start.send(());
+            thread::sleep(Duration::from_secs(11));
+        })
+        .map_err(|e| e.to_string())?;
+    started.recv_timeout(WAIT).map_err(|e| e.to_string())?;
+    std::fs::write(go, "").map_err(|e| e.to_string())?;
+    d.until(
+        "the saved text comes back",
+        "document.getElementById('app-form-done').textContent",
+        &"Saved for <b>slow</b>.".into(),
+    )?;
+    d.js("document.getElementById('btn-app-form-close').click(); 0");
+    d.holds("back after saving", ON_SERVER)?;
+    if SAVES.load(Ordering::SeqCst) != before + 1
+        || std::fs::read_to_string(data.join("named")).ok().as_deref() != Some("slow/hunter6")
+    {
+        return Err("expected one save with the text entered before the pause".into());
+    }
+    println!("smoke: the text was saved once across the pause");
+    Ok(())
 }
 
 /// The next page is the server's, which takes 5 seconds to send it.

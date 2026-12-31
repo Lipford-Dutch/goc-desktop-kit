@@ -35,6 +35,8 @@ mod win_downloads;
 pub use downloads::smoke;
 pub use files::{create_private_dir, random_hex, write_private};
 pub use launcher::Look;
+#[cfg(all(feature = "smoke", target_os = "macos"))]
+pub use mac_questions::watch;
 pub use menu::{Action, Answers, Desktop, Field, FieldKind, Form, MenuItem, OnSubmit};
 pub use navigation::OutsideLinks;
 pub use origin::HttpPolicy;

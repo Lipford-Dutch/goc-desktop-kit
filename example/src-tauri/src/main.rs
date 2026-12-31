@@ -76,6 +76,8 @@ fn menu() -> Vec<MenuItem> {
         on_submit: Box::new(|desktop, answers| {
             let (name, secret) = (answers.get("name"), answers.get("secret"));
             // For the smoke test: work until it says to go on, and go wrong.
+            #[cfg(target_os = "macos")]
+            smoke::SAVES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let go_on = desktop.data_dir().join("go-on");
             while name == "slow" && !go_on.exists() {
                 std::thread::sleep(Duration::from_millis(50));

@@ -210,8 +210,9 @@ what it leaves behind through its process group.
   server in use may ask, not a frame in it. The text is plain, at most 600
   characters and 6 lines. The answer is "no" if the window leaves the page or
   the app quits, and a page that asks again while the next one is still loading
-  is answered "no" unseen, for 10 seconds at most. After that the person sees its
-  question again. A page that goes on by itself, each time within half a second
+  is answered "no" for you for up to 10 seconds. After that, if the new view
+  has still not arrived, the old page can ask again and its question waits for
+  your answer. A page that goes on by itself, each time within half a second
   of the last answer, is stopped after three times "no" or ten messages. The
   person is told so, and that the page can ask again 30 seconds later; until
   then its questions are answered with "no" unseen. Another server's pages are
