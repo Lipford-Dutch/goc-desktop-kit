@@ -9,6 +9,7 @@ import os
 import plistlib
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -331,13 +332,19 @@ class KillOpening(unittest.TestCase):
     APP = """#!{python}
 import os, pathlib, signal, subprocess, sys, time
 left = pathlib.Path({left!r})
+with left.with_name("output").open("a") as log:
+    os.dup2(log.fileno(), 1)
+    os.dup2(log.fileno(), 2)
 if {replaces} and left.exists():
     try: os.kill(int(left.read_text()), signal.SIGKILL)
     except ProcessLookupError: pass
 time.sleep(0.3)
-server = subprocess.Popen({server!r}, stdin=subprocess.PIPE)
-left.write_text(str(server.pid))
-server.wait()
+# The checker may kill this app as soon as the server appears. Record the
+# child's PID in the child before exec, while its server path is not visible.
+def record_pid():
+    left.write_text(str(os.getpid()))
+server = subprocess.Popen({server!r}, stdin=subprocess.PIPE, preexec_fn=record_pid)
+print("server exit", server.wait(), flush=True)
 """
     SERVER = """import http.server, os, socketserver, sys, threading, time
 def end():
@@ -390,29 +397,49 @@ k.App.kill = late
             # It begins to listen while the check runs.
             stranger = ThreadingHTTPServer(("127.0.0.1", 0), Stranger, bind_and_activate=False)
             threading.Timer(1, lambda: (stranger.server_bind(), stranger.server_activate(), stranger.serve_forever())).start()
-            code = f"import subprocess, sys, kill_opening as k; k.LEFT = 2\n{self.LATE * late}\nk.main(*sys.argv[1:])"
-            done = subprocess.run([sys.executable, "-c", code, app, tmp / "resources", promise], cwd=SCRIPTS,
-                                  capture_output=True, text=True, check=False)
-            subprocess.run(["pkill", "-9", "-f", str(server)], check=False)
-            time.sleep(1)
-            stranger.shutdown()
-            stranger.server_close()
-            self.assertEqual(asked, [])
-            return done.returncode, done.stdout + done.stderr
+            code = f"""import subprocess, sys, kill_opening as k
+k.LEFT = 2
+kill_app = k.App.kill
+def report(app):
+    kill_app(app)
+    if app.process:
+        print("app", app.process.pid, "exit", app.process.returncode, flush=True)
+k.App.kill = report
+{self.LATE * late}
+k.main(*sys.argv[1:])
+"""
+            # Only this check and the servers it leaves behind share the new group.
+            with subprocess.Popen([sys.executable, "-c", code, app, tmp / "resources", promise],
+                                  cwd=SCRIPTS, start_new_session=True, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True) as check:
+                try:
+                    said, _ = check.communicate(timeout=180)
+                finally:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(check.pid, signal.SIGKILL)
+                    time.sleep(1)
+                    stranger.shutdown()
+                    stranger.server_close()
+            output = tmp / "output"
+            details = f"{promise} {hears=} {replaces=} {becomes=} {late=}, checker exit {check.returncode}\n{said}"
+            if output.exists():
+                details += output.read_text(errors="replace")
+            self.assertEqual(asked, [], details)
+            return check.returncode, said, details
 
     def test_a_promise_that_is_kept(self):
         for promise, app in (("with-app", {"hears": True}), ("next-start", {"replaces": True})):
-            code, said = self.kill(promise, **app)
-            self.assertEqual(code, 0, said)
-            self.assertEqual(said.count("nothing is left"), 5, said)
+            code, said, details = self.kill(promise, **app)
+            self.assertEqual(code, 0, details)
+            self.assertEqual(said.count("nothing is left"), 5, details)
 
     def test_a_promise_that_is_not(self):
         for promise, app in (("with-app", {"replaces": True}), ("next-start", {}), ("with-app", {"becomes": True}),
                              ("next-start", {"becomes": True}), ("next-start", {"replaces": True, "late": True})):
-            code, said = self.kill(promise, **app)
-            self.assertNotEqual(code, 0, said)
-            self.assertIn("leaves this running", said)
-            self.assertIn("server.py", said)
+            code, said, details = self.kill(promise, **app)
+            self.assertNotEqual(code, 0, details)
+            self.assertIn("leaves this running", said, details)
+            self.assertIn("server.py", said, details)
 
 
 class Processes(unittest.TestCase):
