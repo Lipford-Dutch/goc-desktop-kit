@@ -83,7 +83,8 @@ The caller says which line that is, and the kit compares it whole:
 | `app-commit` | also knows its commit | `0.4.0 1a2b3c4` | `0.4.0 1a2b3c4` |
 
 `0.4.0` is the version in `tauri.conf.json`, which must be the tag's. The commit
-is its first seven characters. A "v" in front may be left out.
+is its first seven characters: the script cuts the full id, because
+`git rev-parse --short` can give more. A "v" in front may be left out.
 
 - With `app` and `app-commit` a dry run proves what a tag will need: the line is
   the same.
@@ -174,7 +175,9 @@ older one a repeated run could leave the release a draft
   `--version`, so the crate and the workflow must be from the same kit. An
   AppImage has no version of its own; its program must be the one in the `.deb`.
   Each is started with the libraries it has on a person's computer: the AppImage
-  with those it brings, the `.deb` with what it depends on and nothing else.
+  with those it brings, the `.deb` with what it depends on and nothing else. That does
+  not prove what a program opens later, such as the library of the tray or the
+  helper programs of WebKit; starting the whole app does, see below.
   The summary of each check job lists what was found.
 - **The checks** open each installer, fail if a program in it links to a library
   that is neither in it nor part of the system, and run the app's boot check
@@ -185,6 +188,32 @@ older one a repeated run could leave the release a draft
 
 `actionlint` 1.7.12 does not know `queue` under `concurrency`, nor
 `job.workflow_sha`, and complains about both. GitHub has them.
+
+## The oldest systems
+
+| | An app runs on | Built on | Started on |
+|---|---|---|---|
+| macOS | macOS 15 or newer, Apple silicon | `macos-15` | `macos-15` |
+| Linux | Ubuntu 24.04 or newer, 64-bit Intel or AMD | `ubuntu-24.04` | Plain Ubuntu 24.04 and 26.04 |
+| Windows | Windows 10 or newer, 64-bit | `windows-2025` | `windows-2025` |
+
+- **They are the same for all apps** and stand in one place, the outputs of the
+  first job in `release-desktop.yml`. No input changes them.
+- **The stage action** runs on those systems, on macOS with
+  `MACOSX_DEPLOYMENT_TARGET` set. A library or a language it downloads must be
+  made for that system too: "for macOS 14" is right, "for macOS 26" is not.
+- **Every program and library in the finished files is checked.** On macOS and
+  Windows for the system version it asks for, on Ubuntu for each version of each
+  system library.
+- **Every package is installed and started** as a person does. The server has to
+  answer, and on Linux and Windows the window has to have a page. On Ubuntu that
+  is in a container with nothing but what the package asks for. For an AppImage
+  that is a short list of libraries that every desktop has,
+  `scripts/desktop-libraries.txt`.
+- **What this does not show:** GitHub has no Windows 10, and its macOS 15 is the
+  newest 15. A function that came with 15.4 is there, but not on a Mac with 15.0.
+- **A version of an app that asks for more than the last one did** does not open
+  on older systems. Say so in its release notes.
 
 ## Proving a change
 

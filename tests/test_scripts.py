@@ -21,6 +21,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
+import check_oldest  # noqa: E402
 import entitlements  # noqa: E402
 import publish  # noqa: E402
 import rehearse  # noqa: E402
@@ -62,6 +63,64 @@ class CheckLinks(unittest.TestCase):
         # The Visual C++ runtime is on build machines, not on every computer.
         self.assertEqual(
             self.found(check_links.windows, loads, files=files), ["VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"])
+
+
+class CheckOldest(unittest.TestCase):
+    def found(self, check, said, oldest, content=b"", names=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "server"
+            file.write_bytes(content)
+            with mock.patch.object(check_oldest, "output", lambda *c: "Mach-O" if c[0] == "file" else said(c[-1])):
+                return list(check(file, names, oldest))
+
+    def test_macos(self):
+        new = "      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform {}\n    minos {}\n      sdk 26.2\n"
+        old = "      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version {}\n      sdk 10.15\n"
+        for loads in (new.format(1, "15.0"), new.format("MACOS", "11.0"), old.format("10.13"), new.format(2, "17.0"), ""):
+            self.assertEqual(self.found(check_oldest.mac, lambda _: loads, "15.0"), [], loads)
+        for loads in (new.format(1, "15.4"), new.format("MACOS", "26.0"), old.format("15.1"),
+                      new.format(1, "11.0") + new.format(1, "26.0")):
+            self.assertEqual(len(self.found(check_oldest.mac, lambda _: loads, "15.0")), 1, loads)
+
+    def test_linux(self):
+        system = """
+Version definition section '.gnu.version_d' contains 3 entries:
+  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libc.so.6
+  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: GLIBC_2.38
+  0x0038: Rev: 1  Flags: WEAK  Index: 3  Cnt: 1  Name: GLIBC_2.39
+"""
+        program = """
+Version needs section '.gnu.version_r' contains 2 entries:
+  000000: Version: 1  File: libc.so.6  Cnt: 3
+  0x0010:   Name: GLIBC_2.39  Flags: none  Version: 4
+  0x0020:   Name: GLIBC_2.44  Flags: WEAK  Version: 3
+  0x0030:   Name: GLIBC_2.43  Flags: none  Version: 2
+  0x0040: Version: 1  File: libown.so.1  Cnt: 1
+  0x0050:   Name: OWN_9  Flags: none  Version: 5
+"""
+        elf = b"\x7fELF" + bytes(14) + (62).to_bytes(2, "little")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("libc.so.6", "libown.so.1"):
+                (Path(tmp) / name).write_text("")
+            with mock.patch.object(check_oldest, "LIBRARIES", [Path(tmp)]):
+                def found(names, content=elf):
+                    said = lambda file: program if file.endswith("server") else system
+                    return self.found(check_oldest.linux, said, "24.04", content, names)
+                self.assertEqual(found({"libown.so.1"}), ["GLIBC_2.43 of libc.so.6"])
+                self.assertEqual(found(()), ["GLIBC_2.43 of libc.so.6", "OWN_9 of libown.so.1"])
+                # A program for another processor is not for this system at all.
+                self.assertEqual(found((), elf[:18] + b"\xb7\0"), [])
+
+    def test_windows(self):
+        def program(system, subsystem):
+            data = bytearray(0x200)
+            data[:2], data[0x3C], data[0x80:0x84] = b"MZ", 0x80, b"PE\0\0"
+            for at, version in ((40, system), (48, subsystem)):
+                for n, part in enumerate(version):
+                    data[0x98 + at + 2 * n] = part
+            return bytes(data)
+        for asked, count in (((6, 0), (6, 2)), 0), (((10, 0), (10, 0)), 0), (((6, 0), (10, 1)), 1), (((11, 0), (6, 0)), 1):
+            self.assertEqual(len(self.found(check_oldest.windows, None, "10.0", program(*asked))), count, asked)
 
 
 class Entitlements(unittest.TestCase):
@@ -261,7 +320,8 @@ while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
 mkdir -p "$m/App.app/Contents/MacOS"; ln -s /Applications "$m/Applications"
 """ + PROGRAM % (("$m/App.app/Contents/MacOS/app",) * 2),
         "plutil": """case "$2" in
-CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;; *) echo app ;; esac""",
+CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;;
+LSMinimumSystemVersion) echo "${MINIMUM-15.0}" ;; *) echo app ;; esac""",
         "sandbox-exec": "exit 0",
         "pwsh": 'mkdir -p "$TARGET"; touch "$TARGET/uninstall.exe"; ' + PROGRAM % (("$TARGET/app.exe",) * 2)
         + """; printf 'version installer: %s\\r\\nversion program: %s\\r\\n' "${INSTALLER-1.2.3}" "${INSTALLED-1.2.3}" """,
@@ -279,9 +339,10 @@ CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BU
             (tmp / "boot.sh").write_text("exit 0\n")
             (tmp / "server.sh").write_text(server + "\n")
             env |= {
-                "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(), "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
+                "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(),
+                "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
                 "BOOT_CHECK": str(tmp / "boot.sh"), "SERVER_VERSION": str(tmp / "server.sh"),
-                "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                "OLDEST": "15.0", "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
             }
             done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
                                   env=env, capture_output=True, text=True, check=False)
@@ -308,6 +369,12 @@ CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BU
                     self.assertNotEqual(code, 0)
                     self.assertIn(f"is version '{version}', not 1.2.3", error)
         self.assertNotEqual(self.check("Linux", OTHER_BUILD="1")[0], 0)
+
+    def test_the_app_says_which_macos_it_needs(self):
+        for minimum in ("10.13", "26.0", ""):
+            code, error, _ = self.check("Darwin", MINIMUM=minimum)
+            self.assertNotEqual(code, 0)
+            self.assertIn(f"says it needs macOS '{minimum}', not 15.0", error)
 
     def test_an_app_with_its_own_shell_is_not_started(self):
         for system in ("Linux", "Darwin", "MINGW64_NT"):
@@ -719,7 +786,7 @@ else
 fi
 if [ "$1" = --version ]; then
   case "${FAIL-}" in
-    "--version stays") sleep 60 ;;
+    "--version stays") sleep 120 ;;
     "--version failed") echo 0.0.9 ;;
     "--version starts") echo 0.1.0; mkdir -p "$data" ;;
     *) echo 0.1.0 ;;

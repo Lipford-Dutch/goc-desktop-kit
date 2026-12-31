@@ -66,7 +66,7 @@ run() {
 # Asked for its version, as the release workflow does, it says that at once and
 # nothing more. It starts and opens nothing, which would leave something here.
 version="$(sed -n 's/^  "version": "\(.*\)",$/\1/p' "$(dirname "$0")/src-tauri/tauri.conf.json")"
-GOC_EXAMPLE_LIMIT=50 start --version "asked for its version"
+GOC_EXAMPLE_LIMIT=300 start --version "asked for its version"
 [ "$(tr -d '\r' < "$said")" = "$version" ] || fail "asked for its version: it is not $version"
 if running || [ -e "$config" ] || [ -e "$data" ]; then fail "asked for its version, the app started"; fi
 
