@@ -182,6 +182,11 @@ impl Desktop {
         self.state.local_port()
     }
 
+    /// The selected remote server's name, or None for local or no selection.
+    pub fn active_remote_name(&self) -> Option<String> {
+        self.state.active_remote_name()
+    }
+
     /// Puts an item in its place in the menu, or changes its text there.
     pub fn show_item(&self, id: &str, text: impl Into<String>) -> Result<(), String> {
         self.change_item(id, Some(text.into()))

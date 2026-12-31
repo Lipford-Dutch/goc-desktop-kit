@@ -112,7 +112,9 @@ sentences below.
 - **An item's action runs whichever server is shown**, also a remote one, and
   while the bundled server is not running. An app whose action is about the
   local workspace checks that itself: `Desktop::local_port` is the bundled
-  server's port while it is ready.
+  server's port while it is ready. `Desktop::active_remote_name` gives the
+  selected remote server's name, or `None` for the local workspace or while
+  the person has yet to choose a server.
 - **Opening a form leaves the server's page, and closing it loads that page
   again.** The address is kept. How far the page was scrolled and anything typed
   on it and not saved are lost, as with "Switch server…".

@@ -843,6 +843,11 @@ impl AppState {
         self.runtime().local_port
     }
 
+    pub fn active_remote_name(&self) -> Option<String> {
+        let selected = self.runtime().servers.get().startup()?;
+        (selected.mode == ServerMode::Remote).then_some(selected.name)
+    }
+
     pub fn log(&self, message: &str) {
         self.life.log.line(message);
     }
@@ -1316,6 +1321,66 @@ mod tests {
             quitting: Arc::default(),
             reopen: Arc::default(),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_local_workspace_has_no_remote_name() {
+        let dir = crate::files::tests::TempDir::new();
+        assert_eq!(state(&dir, "").active_remote_name(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_remote_name_while_waiting_for_a_choice() {
+        let dir = crate::files::tests::TempDir::new();
+        let app = state(&dir, "");
+        app.runtime()
+            .servers
+            .edit(|store, policy| {
+                let id = store.add("Shop", "https://shop.example", policy)?;
+                store.select(&id)?;
+                store.choice_pending = true;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(app.active_remote_name(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_blank_remote_name_uses_the_same_host_and_port_as_the_server_list() {
+        let dir = crate::files::tests::TempDir::new();
+        let app = state(&dir, "");
+        app.runtime()
+            .servers
+            .edit(|store, policy| {
+                let id = store.add("  ", "https://shop.example:8443", policy)?;
+                store.select(&id)
+            })
+            .unwrap();
+        assert_eq!(
+            app.active_remote_name().as_deref(),
+            Some("shop.example:8443")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_remote_name_is_the_full_current_selection_even_without_the_file() {
+        let dir = crate::files::tests::TempDir::new();
+        let app = state(&dir, "");
+        let name = format!("L'atelier \"東京\" {}", "é".repeat(2048));
+        app.runtime()
+            .servers
+            .edit(|store, policy| {
+                store.add("Other", "https://other.example", policy)?;
+                let id = store.add(&name, "https://shop.example", policy)?;
+                store.select(&id)
+            })
+            .unwrap();
+        std::fs::remove_file(dir.0.join("config").join(FILE_NAME)).unwrap();
+        assert_eq!(app.active_remote_name(), Some(name));
     }
 
     #[cfg(unix)]
