@@ -505,7 +505,6 @@ fn run_preparation(
     };
     process.watch(|_, _| {});
     show();
-    state.life.record(&process);
 
     let deadline = Instant::now() + timeout;
     let how = loop {
@@ -599,7 +598,6 @@ fn start_local(
         server
     };
     server.watch(on_end);
-    state.life.record(&server);
 
     let deadline = Instant::now() + START_TIMEOUT;
     while Instant::now() < deadline {

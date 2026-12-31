@@ -27,8 +27,9 @@ impl Lock {
 
     /// Starts `command` and leaves the lock with it, and with everything it
     /// starts that does not close it: held until the last of them is gone.
+    /// `made` is told its number at once.
     #[cfg(unix)]
-    pub fn spawn(self, command: &mut Command) -> io::Result<Child> {
+    pub fn spawn(self, command: &mut Command, made: impl FnOnce(u32)) -> io::Result<Child> {
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
         let fd = self.0.as_raw_fd();
@@ -40,20 +41,21 @@ impl Lock {
         // SAFETY: fcntl may be called between fork and exec, and `self` keeps
         // the file open until the process is started.
         unsafe { command.pre_exec(keep) };
-        command.spawn()
+        command.spawn().inspect(|child| made(child.id()))
     }
 
     /// The program is made without being run, given a handle of its own, and
     /// then run. The app's handle is never one that others can inherit, so
-    /// nothing else that is started in this moment gets it.
+    /// nothing else that is started in this moment gets it. `made` is told its
+    /// number before it runs.
     #[cfg(windows)]
-    pub fn spawn(self, command: &mut Command) -> io::Result<Child> {
+    pub fn spawn(self, command: &mut Command, made: impl FnOnce(u32)) -> io::Result<Child> {
         use std::os::windows::process::CommandExt;
         use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
         let mut child = command
             .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
             .spawn()?;
-        self.give_and_run(&child).inspect_err(|_| {
+        self.give_and_run(&child, made).inspect_err(|_| {
             let _ = child.kill();
             let _ = child.wait();
         })?;
@@ -61,11 +63,14 @@ impl Lock {
     }
 
     #[cfg(windows)]
-    fn give_and_run(&self, child: &Child) -> io::Result<()> {
+    fn give_and_run(&self, child: &Child, made: impl FnOnce(u32)) -> io::Result<()> {
         use std::os::windows::io::AsRawHandle;
         use std::os::windows::process::ChildExt;
         use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS};
         use windows_sys::Win32::System::Threading::{GetCurrentProcess, ResumeThread};
+        // First of all: if this app dies before it, what is left has never run
+        // and has no lock.
+        made(child.id());
         // What the program starts gets it too, so it can inherit there.
         let inherit = 1;
         let mut theirs = std::ptr::null_mut();
@@ -162,12 +167,45 @@ mod tests {
         drop(first);
         let lock = take().unwrap();
 
-        let mut program = lock.spawn(&mut waiting()).unwrap();
+        let mut program = lock.spawn(&mut waiting(), |_| {}).unwrap();
         let held = take().is_none();
         program.kill().unwrap();
         program.wait().unwrap();
         assert!(held, "the program did not get it");
         assert!(take().is_some());
+    }
+
+    #[test]
+    fn its_number_is_told_while_nobody_else_can_have_the_lock() {
+        let dir = TempDir::new();
+        let path = dir.0.join("a.lock");
+        let lock = Lock::take(&path, Duration::ZERO).unwrap().unwrap();
+        let mut told = None;
+        let made = |pid| told = Some((pid, Lock::take(&path, Duration::ZERO).unwrap().is_none()));
+        let mut program = lock.spawn(&mut waiting(), made).unwrap();
+        program.kill().unwrap();
+        program.wait().unwrap();
+        assert_eq!(told, Some((program.id(), true)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn its_number_is_told_before_it_runs() {
+        let dir = TempDir::new();
+        let lock = Lock::take(&dir.0.join("a.lock"), Duration::ZERO);
+        let ran = dir.0.join("ran");
+        let mut command = Command::new("cmd");
+        command.args(["/d", "/c", "mkdir ran"]).current_dir(&dir.0);
+        let mut early = None;
+        let made = |_| {
+            // Far more than it needs.
+            thread::sleep(Duration::from_secs(3));
+            early = Some(ran.exists());
+        };
+        let mut program = lock.unwrap().unwrap().spawn(&mut command, made).unwrap();
+        program.wait().unwrap();
+        assert_eq!(early, Some(false));
+        assert!(ran.exists(), "it never ran");
     }
 
     #[test]
@@ -186,7 +224,7 @@ mod tests {
                     }
                     others
                 });
-                let program = lock.spawn(&mut waiting());
+                let program = lock.spawn(&mut waiting(), |_| {});
                 done.store(true, Ordering::SeqCst);
                 (program.unwrap(), others.join().unwrap())
             });

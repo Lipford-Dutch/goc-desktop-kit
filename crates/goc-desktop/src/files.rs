@@ -1,7 +1,7 @@
 //! Files only their owner can read, and the system's own programs.
 
 use rand::RngCore;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -16,6 +16,20 @@ pub fn random_hex(n: usize) -> String {
 /// The new file is written under a name of its own, so nothing already in the
 /// folder is written through, and it is removed again if anything fails.
 pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_whole(path, contents, File::sync_all)
+}
+
+/// The same for what means nothing after the system has gone down, so without
+/// the wait until the disk has it.
+pub(crate) fn note_private(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_whole(path, contents, |_| Ok(()))
+}
+
+fn write_whole(
+    path: &Path,
+    contents: &[u8],
+    settle: impl FnOnce(&File) -> io::Result<()>,
+) -> io::Result<()> {
     let tmp = path.with_extension(random_hex(8));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
@@ -25,7 +39,7 @@ pub fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
         options.mode(0o600);
     }
     let mut file = options.open(&tmp)?;
-    let written = file.write_all(contents).and_then(|()| file.sync_all());
+    let written = file.write_all(contents).and_then(|()| settle(&file));
     drop(file);
     let saved = written.and_then(|()| fs::rename(&tmp, path));
     if saved.is_err() {
