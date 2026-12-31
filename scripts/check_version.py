@@ -5,7 +5,8 @@ Usage: check_version.py <src-tauri folder> <product name> <label> <tag or empty>
 Prints for $GITHUB_OUTPUT version=<version> and server=<what the app's server must
 say>. OWN_SHELL: true if the app says that it does not use the kit's crate, which
 must be so. SERVER_VERSION: what its server says, see SERVER_SAYS. SHA: the commit.
-SERVER_ENDS: what the app promises, see kill_opening.py.
+SERVER_ENDS: what the app promises, see kill_opening.py. NOTES: the text of the
+release, needed unless WAIT is true: then another workflow of the app makes it.
 """
 
 import json
@@ -54,6 +55,8 @@ def main(folder, product, label, tag):
         return f"server_version is {says!r}, not one of {', '.join(SERVER_SAYS)}"
     if (ends := os.environ["SERVER_ENDS"]) not in ("with-app", "next-start"):
         return f"server_ends is {ends!r}, not 'with-app' or 'next-start'"
+    if os.environ["WAIT"] != "true" and not os.environ["NOTES"].strip():
+        return "release_notes is empty, and the kit makes the release: give it the version's section of the changelog"
     print(f"version={version}")
     print(f"server={SERVER_SAYS[says](label, version, os.environ['SHA'])}")
     return None

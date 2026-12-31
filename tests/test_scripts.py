@@ -829,7 +829,7 @@ class ResolveRelease(unittest.TestCase):
 
 class CheckVersion(unittest.TestCase):
     def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App", crate="goc-desktop",
-              own="false", says="label", ends="with-app", line="\n"):
+              own="false", says="label", ends="with-app", line="\n", wait="false", notes="All of it"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tauri.conf.json").write_text(json.dumps({"productName": "App", "version": conf}))
@@ -841,7 +841,8 @@ class CheckVersion(unittest.TestCase):
             )
             run = subprocess.run(
                 [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag or "dev-1", tag],
-                env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SERVER_ENDS": ends, "SHA": "1a2b3c4d" * 5},
+                env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SERVER_ENDS": ends, "SHA": "1a2b3c4d" * 5,
+                                  "WAIT": wait, "NOTES": notes},
                 capture_output=True, text=True, check=False,
             )
             return run.stdout.strip() if run.returncode == 0 else None
@@ -860,6 +861,11 @@ class CheckVersion(unittest.TestCase):
             with self.subTest(wrong):
                 self.assertIsNone(self.check(**wrong))
 
+    def test_a_release_that_the_kit_makes_has_notes(self):
+        for notes in ("", " \n"):
+            self.assertIsNone(self.check(notes=notes))
+            self.assertIsNotNone(self.check(notes=notes, wait="true"), "the app's own workflow makes it")
+
     def test_an_app_says_whose_shell_it_has(self):
         for line in ("\n", "\r\n"):
             self.assertIsNotNone(self.check(line=line))
@@ -869,43 +875,61 @@ class CheckVersion(unittest.TestCase):
                     self.assertIsNone(self.check(line=line, **wrong))
 
 
-class Plan(unittest.TestCase):
+class MissingFrom(unittest.TestCase):
     wanted = {"a.dmg": "11", "b.exe": "22"}
 
     @staticmethod
-    def asset(name, digest, state="uploaded", id=7):
-        return {"id": id, "name": name, "digest": f"sha256:{digest}", "state": state}
+    def asset(name, digest, state="uploaded"):
+        return {"id": 7, "name": name, "digest": f"sha256:{digest}", "state": state}
 
-    def test_a_published_file_is_never_replaced_and_nothing_else_is_uploaded(self):
-        with self.assertRaisesRegex(publish.Refused, "b.exe"):
-            publish.plan([self.asset("b.exe", "99")], self.wanted, True)
-        # GitHub gives no digest for old files: they count as different.
-        with self.assertRaises(publish.Refused):
-            publish.plan([{"id": 1, "name": "a.dmg", "state": "uploaded"}], self.wanted, True)
+    def missing(self, *assets, draft=False):
+        said = io.StringIO()
+        with contextlib.redirect_stdout(said):
+            try:
+                return publish.missing_from("o/r", {"tag_name": "v1.2.3", "draft": draft, "assets": assets}, self.wanted), said.getvalue()
+            except publish.Refused as why:
+                return str(why), said.getvalue()
 
     def test_a_run_again_skips_what_is_there(self):
         have = [self.asset("a.dmg", "11"), self.asset("other.tar.gz", "33")]
-        self.assertEqual(publish.plan(have, self.wanted, True), (["b.exe"], []))
-        have.append(self.asset("b.exe", "22"))
-        self.assertEqual(publish.plan(have, self.wanted, True), ([], []))
+        self.assertEqual(self.missing(*have), (["b.exe"], ""))
+        self.assertEqual(self.missing(*have, self.asset("b.exe", "22")), ([], ""))
 
-    def test_a_draft_s_file_and_a_broken_upload_are_replaced(self):
-        have = [self.asset("b.exe", "99")]
-        self.assertEqual(publish.plan(have, self.wanted, False), (["a.dmg", "b.exe"], [7]))
-        have = [self.asset("b.exe", "99", state="starter")]
-        self.assertEqual(publish.plan(have, self.wanted, True), (["a.dmg", "b.exe"], [7]))
+    def test_a_different_file_stops_everything_on_a_draft_too(self):
+        # GitHub gives no digest for old files: they count as different.
+        old = {"id": 1, "name": "b.exe", "state": "uploaded"}
+        for draft, todo in ((False, "Release a new version"), (True, "delete the draft by hand")):
+            for asset in (self.asset("b.exe", "99"), old):
+                why, said = self.missing(asset, draft=draft)
+                self.assertRegex(why, f"never replaced or deleted: b.exe. .*{todo}")
+                self.assertNotIn("DELETE", said)
+
+    def test_a_broken_upload_is_left_to_a_person(self):
+        for draft in (False, True):
+            why, said = self.missing(self.asset("b.exe", "22", state="starter"), draft=draft)
+            self.assertIn("The log has the command", why)
+            self.assertIn("    gh api --method DELETE repos/o/r/releases/assets/7\n", said)
 
 
 class Rehearse(unittest.TestCase):
-    def main(self, releases, found=SHA, wait="false", runs=()):
-        self.asked = []
+    def setUp(self):
+        self.files = {n: f"The real {n}".encode() for n in publish.expected_names("App", "v1.10.0")}
+
+    def released(self, tag="v1.10.0", files=()):
+        return {"tag_name": tag, "draft": False, "body": "Out.", "assets": [
+            {"id": 1, "name": n, "state": "uploaded", "digest": f"sha256:{hashlib.sha256(self.files[n]).hexdigest()}"} for n in files]}
+
+    def main(self, releases, found=SHA, wait="false", runs=(), latest="v1.10.0", notes="All of it"):
+        self.asked, real = [], subprocess.run
 
         def gh(*args):
+            self.asked.append(args[-1])
             if "/actions/workflows/release.yml/runs" in args[-1]:
-                self.asked.append(args[-1])
                 return json.dumps({"workflow_runs": list(runs)})
             if "releases?per_page" in args[-1]:
                 return json.dumps([releases] if "--slurp" in args else releases)
+            if args[-1].endswith("/releases/latest"):
+                return json.dumps({"tag_name": latest})
             if "/git/ref/tags/" in args[-1]:
                 return json.dumps({"object": {"type": "tag", "sha": "c" * 40}})
             if "/git/tags/" in args[-1]:
@@ -914,9 +938,17 @@ class Rehearse(unittest.TestCase):
                 return json.dumps({"sha": SHA})
             raise AssertionError(args)
 
-        env = {"GITHUB_REPOSITORY": "o/r", "WAIT": wait, "RELEASE_WORKFLOW": "release.yml"}
+        def download(command, **kwargs):
+            if command[:3] != ["gh", "release", "download"]:
+                return real(command, **kwargs)
+            for name, content in self.files.items():
+                self.assertIn(name, command)
+                (Path(command[command.index("--dir") + 1]) / name).write_bytes(content)
+
+        env = {"GITHUB_REPOSITORY": "o/r", "WAIT": wait, "RELEASE_WORKFLOW": "release.yml", "PREFIX": "App", "NOTES": notes}
         said = io.StringIO()
         with mock.patch.object(publish, "gh", gh), mock.patch.object(rehearse, "resolve", lambda *_: found), \
+                mock.patch.object(subprocess, "run", download), mock.patch.object(publish.time, "sleep"), \
                 mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said):
             rehearse.main()
         return said.getvalue()
@@ -928,6 +960,41 @@ class Rehearse(unittest.TestCase):
             self.assertIn("::notice::Skipped: o/r has no release yet,", self.main(releases))
         self.assertIn("has no release with a tag like v1.2.3 among its newest 100,", self.main([draft, other]))
 
+    def test_making_the_release_is_played_with_every_question(self):
+        said = self.main([self.released()])
+        self.assertIn("Publishing would create: --draft --verify-tag\n", said)
+        self.assertEqual(said.count("Publishing would upload: "), 2)
+        self.assertIn("Publishing would edit: --draft=false --latest=false --tag --verify-tag\n", said)
+        self.assertIn("The notes would be:\nAll of it\n", said)
+        for question in ("repos/o/r/releases/latest", "repos/o/r/commits/refs/tags/v1.10.0"):
+            self.assertGreaterEqual(self.asked.count(question), 2, "before and after")
+        # An app that is to give the notes and does not.
+        with self.assertRaisesRegex(publish.Refused, "no release_notes"):
+            self.main([self.released()], notes=" ")
+
+    def test_its_own_installers_are_skipped_and_others_refused(self):
+        said = self.main([self.released(files=self.files)])
+        self.assertIn("Its own installers again: all four are skipped\nOthers under their names: refused\n", said)
+        self.assertIn("::notice::Skipped: v1.10.0 does not have the four installers of App", self.main([self.released()]))
+        # Not the files that were published, by what GitHub says of them.
+        release = self.released(files=self.files)
+        release["assets"][2]["digest"] = "sha256:00"
+        with self.assertRaisesRegex(publish.Refused, "already has different files"):
+            self.main([release])
+
+    def test_a_step_too_many_or_too_few_is_noticed(self):
+        with mock.patch.object(publish, "publish_draft", lambda repo, tag, sha, wanted, draft, *_: (draft, None, None)), \
+                self.assertRaisesRegex(publish.Refused, "and not .'create', 'upload', 'upload', 'edit'"):
+            self.main([self.released()])
+        with mock.patch.object(publish, "missing_from", lambda repo, release, wanted: list(wanted)), \
+                self.assertRaisesRegex(publish.Refused, "again would not all be skipped"):
+            self.main([self.released(files=self.files)])
+
+    def test_files_that_are_not_refused_are_noticed(self):
+        with mock.patch.object(publish, "same", lambda *_: True), \
+                self.assertRaisesRegex(publish.Refused, "other files under the names of v1.10.0 were not refused"):
+            self.main([self.released(files=self.files)])
+
     def test_only_what_is_known_to_read_is_done(self):
         path = "repos/o/r/releases?per_page=100"
         for args in [("api", path), ("api", "--paginate", "--slurp", path)]:
@@ -937,8 +1004,19 @@ class Rehearse(unittest.TestCase):
                      ("api", "graphql"), ("api",), ("release", "upload", "v1.2.3")]:
             self.assertFalse(rehearse.only_reads(args), args)
 
+    def test_a_change_it_does_not_know_stops_it(self):
+        real = publish.check_tag
+        for call in (("release", "delete", "v1.10.0"), ("api", "--method", "DELETE", "repos/o/r/releases/assets/1")):
+            def adds(*args, call=call):
+                publish.gh(*call)
+                real(*args)
+
+            with self.subTest(call), mock.patch.object(publish, "check_tag", adds), \
+                    self.assertRaisesRegex(publish.Refused, "publishing would do what it never does: .*" + call[1]):
+                self.main([self.released()])
+
     def test_the_newest_one_is_only_read(self):
-        releases = [{"tag_name": t, "draft": False, "assets": []} for t in ("v1.10.0", "v1.9.0")]
+        releases = [self.released(tag) for tag in ("v1.10.0", "v1.9.0")]
         self.assertIn(f"Rehearsed with v1.10.0 at {SHA}. Nothing", self.main(releases))
         with self.assertRaisesRegex(publish.Refused, "resolve-release.sh found bbb"):
             self.main(releases, "b" * 40)
@@ -946,35 +1024,42 @@ class Rehearse(unittest.TestCase):
     def test_it_waits_once_if_the_app_s_own_workflow_makes_the_release(self):
         releases = [{"tag_name": "v1.10.0", "draft": False, "assets": []}]
         waiting = "Waiting for release.yml to publish v1.10.0"
+        runs_of = "repos/o/r/actions/workflows/release.yml/runs?head_sha=" + SHA + "&event=push"
         self.assertNotIn(waiting, self.main(releases))
-        self.assertEqual(self.asked, [])
+        self.assertNotIn(runs_of, self.asked)
         # That run can have failed after the release was out.
         for runs in ([], [{"status": "completed", "conclusion": "failure"}]):
             self.assertIn(f"Publishing waited once: {waiting}", self.main(releases, wait="true", runs=runs))
-            self.assertEqual(len(self.asked), 1)
+            self.assertEqual(self.asked.count(runs_of), 1)
 
     def test_a_loop_that_does_not_go_round_is_noticed(self):
         releases = [{"tag_name": "v1.10.0", "draft": False, "assets": []}]
         with mock.patch.object(publish, "wait_for_published", lambda *_: releases[0]), \
-                self.assertRaisesRegex(publish.Refused, "waited 0 times"):
+                self.assertRaisesRegex(publish.Refused, "GitHub does not show the release v1.10.0"):
             self.main(releases, wait="true")
 
 
 class Publish(unittest.TestCase):
-    """main() against a stand-in for GitHub."""
+    """run() against a stand-in for GitHub."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.folder = Path(tmp.name)
+        self.folder = Path(tmp.name, "dist")
+        self.folder.mkdir()
         self.names = publish.expected_names("App", "v1.2.3")
         for name in self.names:
             (self.folder / name).write_text(name)
+        self.sums = "App-v1.2.3-desktop-checksums.txt"
+        self.latest, self.marks = "v1.2.2", False  # What is Latest, and if GitHub marks this one regardless.
         self.calls, self.releases, self.tag_sha, self.runs, self.breaks = [], [], SHA, [], None
         self.meanwhile = lambda: None  # What a person does while the files go up.
+        self.slow = 0  # How many looks do not show the last change yet.
+        self.shown, self.unseen = [], 0
+        self.untagged = None  # The step just before which somebody deletes the tag.
         self.env = {
-            "GITHUB_REPOSITORY": "o/r", "TAG": "v1.2.3", "SHA": SHA, "PRODUCT": "App",
-            "PREFIX": "App", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml",
+            "GITHUB_REPOSITORY": "o/r", "TAG": "v1.2.3", "SHA": SHA, "PRODUCT": "App", "NOTES": "### Fixed\n\n- All of it\n",
+            "PREFIX": "App", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml", "GITHUB_STEP_SUMMARY": str(Path(tmp.name, "summary")),
         }
 
     def gh(self, *args):
@@ -984,72 +1069,325 @@ class Publish(unittest.TestCase):
             return json.dumps({"sha": self.tag_sha})
         if "/actions/workflows/" in line:
             return json.dumps({"workflow_runs": self.runs})
+        if line.endswith("/releases/latest"):
+            if self.latest is None:
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="gh: Not Found (HTTP 404)")
+            return json.dumps({"tag_name": self.latest})
         if "releases?per_page" in line:
+            if self.unseen:
+                self.unseen -= 1
+                return json.dumps([self.shown])
             return json.dumps([self.releases])
         if args[0] == "release":
+            self.shown, self.unseen = json.loads(json.dumps(self.releases)), self.slow
             if self.breaks and args[1] == self.breaks:
                 self.breaks = None
-                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="connection reset")
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="connection\nreset")
+            # gh looks for the tag to create a release of, and with `edit` for the one --tag names only.
+            looks = "--verify-tag" in args and (args[1] == "create" or "--tag" in args)
+            if args[1] == self.untagged and looks:
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="tag v1.2.3 doesn't exist in the repo o/r")
             self.release(args)
             if args[1] == "upload":
                 self.meanwhile()
         return ""
 
     def release(self, args):
-        """What GitHub does with it. Notes are those given, then its own."""
+        """What GitHub does with it."""
         if args[1] == "create":
-            notes = args[args.index("--notes") + 1] + "\r\n\r\n## What's Changed\r\n* All of it"
-            self.releases.append({"tag_name": "v1.2.3", "draft": True, "assets": [], "body": notes,
+            self.releases.append({"tag_name": args[2], "draft": True, "prerelease": "--prerelease" in args, "assets": [], "body": args[args.index("--notes") + 1],
                                   "author": {"login": "github-actions[bot]"}})
         elif args[1] == "upload":
             for file in args:
                 if file.startswith(str(self.folder)):
-                    digest = hashlib.sha256(Path(file).read_bytes()).hexdigest()
-                    self.releases[0]["assets"].append({
-                        "id": 1, "name": Path(file).name, "state": "uploaded", "digest": f"sha256:{digest}"})
+                    self.releases[0]["assets"].append(self.asset(Path(file).name, Path(file).read_bytes()))
         elif args[1] == "edit":
             self.releases[0] |= {"draft": "--draft=false" not in args, "body": args[args.index("--notes") + 1]}
+            if "--latest=false" not in args or self.marks:
+                self.latest = "v1.2.3"
+
+    @staticmethod
+    def asset(name, content=b"", state="uploaded"):
+        return {"id": 1, "name": name, "state": state, "digest": f"sha256:{hashlib.sha256(content).hexdigest()}"}
+
+    def theirs(self, body="Notes", login="somebody", draft=True, assets=()):
+        return {"tag_name": "v1.2.3", "draft": draft, "assets": list(assets), "body": body, "author": {"login": login}}
 
     def publish(self, sleep=None):
         """Returns what it said."""
         said = io.StringIO()
-        (self.folder / "App-v1.2.3-desktop-checksums.txt").unlink(missing_ok=True)
+        (self.folder / self.sums).unlink(missing_ok=True)
+        self.slept = mock.Mock(side_effect=sleep)
         with contextlib.redirect_stdout(said), mock.patch.object(publish, "gh", self.gh), mock.patch.dict(os.environ, self.env), \
-                mock.patch.object(publish.time, "sleep", sleep or mock.Mock()):
-            publish.main(self.folder)
+                mock.patch.object(publish.time, "sleep", self.slept):
+            publish.run(self.folder)
         return said.getvalue()
+
+    def stops(self, pattern):
+        with self.assertRaisesRegex(SystemExit, "^::error::.*" + pattern) as stopped:
+            self.publish()
+        self.assertNotIn("\n", str(stopped.exception), "GitHub shows the first line only")
 
     def did(self, *start):
         return [c for c in self.calls if c[: len(start)] == start]
 
+    def steps(self):
+        return [c[1] for c in self.did("release")]
+
     def test_a_new_release_is_a_draft_until_all_files_are_there(self):
         self.publish()
-        steps = [c[1] for c in self.did("release")]
-        self.assertEqual(steps, ["create", "upload", "edit"])
+        self.assertEqual(self.steps(), ["create", "upload", "upload", "edit"])
         self.assertIn("--draft", self.did("release", "create")[0])
-        uploaded = self.did("release", "upload")[0]
-        self.assertEqual(sum(a.startswith(str(self.folder)) for a in uploaded), 5)
-        self.assertNotIn("--clobber", uploaded)
-        self.assertEqual(self.releases[0]["body"], "## What's Changed\n* All of it")
+        for upload in self.did("release", "upload"):
+            self.assertNotIn("--clobber", upload)
+
+    def test_the_checksums_go_last_when_the_rest_was_read_back(self):
+        self.publish()
+        first, last = self.did("release", "upload")
+        self.assertEqual([Path(f).name for f in first[5:]], self.names)
+        self.assertEqual([Path(f).name for f in last[5:]], [self.sums])
+        between = self.calls[self.calls.index(first) + 1:self.calls.index(last)]
+        self.assertTrue([c for c in between if "releases?per_page" in c[-1]])
+        # An installer that is not what was sent, so the release does not count as finished.
+        self.setUp()
+        self.meanwhile = lambda: self.releases[0]["assets"][1].update(digest="sha256:00")
+        self.stops("missing or not the same: App-v1.2.3-Windows-x64-setup.exe. v1.2.3 is a draft")
+        self.assertEqual(self.steps(), ["create", "upload"])
+
+    def test_nothing_is_public_before_all_was_read_back(self):
+        def loses_one():
+            if len(self.releases[0]["assets"]) == 5:
+                del self.releases[0]["assets"][0]
+
+        def breaks_off():
+            self.releases[0]["assets"][-1]["state"] = "starter"
+
+        for goes_wrong in (loses_one, breaks_off):
+            with self.subTest(goes_wrong.__name__):
+                self.calls, self.releases, self.meanwhile = [], [], goes_wrong
+                self.stops("read back, these are missing or not the same: App")
+                self.assertTrue(self.releases[0]["draft"])
+                # Before it is made, and for the files.
+                self.assertEqual(self.slept.call_count, 2 * (publish.LOOKS - 1))
+
+    def test_it_looks_if_it_is_public(self):
+        real = self.release
+        with mock.patch.object(self, "release", lambda args: args[1] == "edit" or real(args)):
+            self.stops("v1.2.3 is still a draft after it was published. Publishing v1.2.3 was tried, so it may be PUBLIC")
+
+    def test_after_publishing_was_tried_it_never_says_draft(self):
+        may = ("Publishing v1.2.3 was tried, so it may be PUBLIC, whatever a list of releases shows. Open "
+               "https://github.com/o/r/releases/tag/v1.2.3 where you are not signed in: if it is there, it is public.")
+        real = self.gh
+
+        def after_edit(does):
+            def gh(*args):
+                answer = real(*args)
+                return does(args, answer) if self.did("release", "edit") else answer
+            return gh
+
+        def fails(args, answer):  # It worked, and the answer was lost.
+            if args[1] == "edit":
+                raise subprocess.CalledProcessError(1, ["gh", *args], stderr="HTTP 504")
+            return answer
+
+        def page(question):
+            return lambda args, answer: "<html>" if question in args[-1] else answer
+
+        def other(question):
+            return lambda args, answer: '{"message": "?"}' if question in args[-1] else answer
+
+        for name, does, why in (
+            ("504", fails, "gh release edit failed: HTTP 504"),
+            ("no JSON for the list", page("releases?per_page"), "GitHub gave an answer that cannot be read"),
+            ("no JSON for Latest", page("/releases/latest"), "GitHub gave an answer that cannot be read"),
+            ("another JSON for Latest", other("/releases/latest"), "GitHub gave an answer that cannot be read"),
+        ):
+            with self.subTest(name):
+                self.calls, self.releases = [], []
+                with mock.patch.object(self, "gh", after_edit(does)):
+                    self.stops(re.escape(why) + ".* " + re.escape(may) + "$")
+                self.assertFalse(self.releases[0]["draft"])
+        # Shown late: the list has it as a draft for longer than this looks.
+        self.setUp()
+        self.slow = 0
+        self.meanwhile = lambda: setattr(self, "slow", publish.LOOKS if len(self.releases[0]["assets"]) == 5 else 0)
+        self.stops("still a draft after it was published. " + re.escape(may) + "$")
+        self.assertFalse(self.releases[0]["draft"])
+
+    def test_an_answer_that_is_no_json_gets_a_sentence(self):
+        for question in ("/releases/latest", "releases?per_page", "/commits/refs/tags/"):
+            for answer in ("", "<html>", '{"message": "?"}'):
+                real = self.gh
+                with self.subTest(question, answer=answer), mock.patch.object(
+                        self, "gh", lambda *args, q=question, a=answer: a if q in args[-1] else real(*args)):
+                    self.stops("GitHub gave an answer that cannot be read .*v1.2.3")
+                    self.assertEqual(self.did("release"), [])
+
+    def test_it_looks_again_if_github_is_slow(self):
+        self.slow = publish.LOOKS - 1
+        self.publish()
+        self.assertFalse(self.releases[0]["draft"])
+        self.assertEqual({c.args[0] for c in self.slept.call_args_list}, {publish.SECONDS_BETWEEN})
+        self.setUp()
+        self.slow = publish.LOOKS
+        self.stops("GitHub does not show the release v1.2.3")
+
+    def test_a_draft_that_is_shown_late_does_not_get_a_second_one(self):
+        self.breaks = "upload"
+        self.stops("connection reset")
+        # The next run's first looks do not show it yet.
+        self.shown, self.unseen, self.calls = [], publish.LOOKS - 1, []
+        self.publish()
+        self.assertNotIn("create", self.steps())
+        self.assertEqual([r["draft"] for r in self.releases], [False])
+
+    def test_two_releases_of_one_tag_stop_it(self):
+        self.releases = [self.theirs(), self.theirs(draft=False)]
+        self.stops("there are 2 releases for v1.2.3. GitHub does not say what state v1.2.3 is in")
+        self.assertEqual(self.did("release"), [])
+
+    def test_a_prerelease_is_marked_as_one(self):
+        self.publish()
+        self.assertFalse(self.releases[0]["prerelease"])
+        self.releases, self.calls = [], []
+        self.env["TAG"] = "v1.2.3-rc.1"
+        for name in self.names:
+            (self.folder / name).rename(self.folder / name.replace("v1.2.3", "v1.2.3-rc.1"))
+        self.sums = "App-v1.2.3-rc.1-desktop-checksums.txt"
+        (self.folder / "App-v1.2.3-desktop-checksums.txt").unlink()
+        self.assertIn("A prerelease never is.", self.publish())
+        self.assertTrue(self.releases[0]["prerelease"])
+
+    def test_it_is_not_marked_latest_and_says_so(self):
+        said = self.publish()
+        self.assertIn("--latest=false", self.did("release", "edit")[0])
+        self.assertEqual(self.latest, "v1.2.2")
+        self.assertIn("v1.2.3 is NOT marked Latest: that is still v1.2.2. Next, a person", said)
+        self.assertIn("gh release edit v1.2.3 --latest --repo o/r", said)
+        self.assertEqual(Path(self.env["GITHUB_STEP_SUMMARY"]).read_text(), said.splitlines()[-1] + "\n")
+
+    def test_latest_that_moved_stops_it_with_the_way_back(self):
+        self.marks = True
+        self.stops("Latest moved from v1.2.2 to v1.2.3 meanwhile. If no person did that, put it back: "
+                   "gh release edit v1.2.2 --latest --repo o/r. Publishing v1.2.3 was tried, so it may be PUBLIC")
+
+    def test_latest_that_a_person_moves_is_not_put_back(self):
+        # While the files go up.
+        self.meanwhile = lambda: setattr(self, "latest", "v1.2.1")
+        self.assertIn("that is still v1.2.1.", self.publish())
+        # GitHub marked it, and a person put it back between the two looks.
+        self.setUp()
+        self.marks, real, seen = True, self.gh, []
+
+        def gh(*args):
+            answer = real(*args)
+            if args[-1].endswith("/releases/latest") and self.did("release", "edit"):
+                seen.append(answer)
+                self.latest = "v1.2.2"
+            return answer
+
+        with mock.patch.object(self, "gh", gh):
+            self.assertIn("that is still v1.2.2.", self.publish())
+        self.assertEqual(len(seen), 2)
+
+    def test_what_is_said_of_latest(self):
+        def said(tag, now):
+            return publish.about_latest("o/r", tag, now, now)
+
+        self.assertEqual(said("v1.2.3", "v1.2.3"), "v1.2.3 is marked Latest.")
+        for newer in ("v1.2.4", "v1.10.0", "v2.0.0"):
+            self.assertIn(f"{newer} is newer, so leave it there.", said("v1.2.3", newer))
+        for older in ("v1.2.2", "v1.1.9", "nightly", None):
+            self.assertIn("Next, a person", said("v1.2.3", older))
+        self.assertTrue(said("v1.2.3-rc.1", "v1.2.2").endswith("that is still v1.2.2. A prerelease never is."))
+
+    def test_the_first_release_of_an_app(self):
+        for marks in (False, True):
+            with self.subTest(marks=marks):
+                self.setUp()
+                self.latest, self.marks = None, marks
+                self.assertIn("v1.2.3 is marked Latest." if marks else "that is still no release.", self.publish())
+                self.assertFalse(self.releases[0]["draft"])
+
+    def test_a_question_that_fails_is_never_an_answer(self):
+        real = self.gh
+        for question in ("/releases/latest", "releases?per_page", "/commits/refs/tags/"):
+            def gh(*args, question=question):
+                if question in args[-1]:
+                    raise subprocess.CalledProcessError(1, ["gh", *args], stderr="gh: Server Error (HTTP 502)")
+                return real(*args)
+
+            with self.subTest(question), mock.patch.object(self, "gh", gh):
+                self.stops("HTTP 502")
+                self.assertEqual(self.did("release"), [])
+
+    def test_the_notes_are_those_that_were_given(self):
+        self.publish()
+        self.assertEqual(self.releases[0]["body"], "### Fixed\n\n- All of it")
+        self.assertNotIn("--generate-notes", self.did("release", "create")[0])
+        # None, and there is no release yet.
+        self.setUp()
+        self.env["NOTES"] = " \n"
+        self.stops("no release_notes to make one with. There is no release v1.2.3.")
+        self.assertEqual(self.did("release"), [])
+        # Others after publishing.
+        self.setUp()
+        real = self.release
+
+        def release(args):
+            real(args)
+            if args[1] == "edit":
+                self.releases[0]["body"] = "Something else"
+
+        with mock.patch.object(self, "release", release):
+            self.stops("the notes of v1.2.3 are not the ones it was given. Publishing v1.2.3 was tried, so it may be PUBLIC")
+
+    def test_other_files_on_the_draft_stop_publishing(self):
+        self.meanwhile = lambda: self.releases[0]["assets"].append(self.asset("App-v1.2.2-Linux-amd64.deb"))
+        self.stops("other files are on the draft v1.2.3: App-v1.2.2-Linux-amd64.deb.* v1.2.3 is a draft")
+        self.assertNotIn("edit", self.steps())
+        # A release that is out may have others: its own workflow put them there.
+        self.releases = [self.theirs(draft=False, assets=[self.asset("app_linux_amd64.tar.gz")])]
+        self.meanwhile = lambda: None
+        self.assertIn("v1.2.3 is public.", self.publish())
 
     def test_a_run_that_broke_off_is_finished_by_the_next(self):
         # While uploading, with some files there or none, and while publishing.
         for breaks, there in (("upload", 0), ("upload", 2), ("edit", 5)):
             with self.subTest(breaks=breaks, there=there):
                 self.releases, self.breaks = [], breaks
-                with self.assertRaises(subprocess.CalledProcessError):
-                    self.publish()
+                shown = "Publishing v1.2.3 was tried, so it may be PUBLIC" if breaks == "edit" else "v1.2.3 is a draft: only people with write access see it."
+                self.stops(f"failed: connection reset. {shown}")
                 self.assertTrue(self.releases[0]["draft"])
                 if breaks == "upload" and there:
                     self.release(("release", "upload", *(str(self.folder / n) for n in self.names[:there])))
                 self.calls = []
                 said = self.publish()
                 self.assertFalse(self.releases[0]["draft"])
-                self.assertEqual(self.releases[0]["body"], "## What's Changed\n* All of it")
+                self.assertEqual(self.releases[0]["body"], "### Fixed\n\n- All of it")
                 self.assertEqual(len(self.releases[0]["assets"]), 5)
                 self.assertIn(f"Uploaded {5 - there} files to v1.2.3; {there} were already there.", said)
                 self.assertNotIn("::warning::", said)
-                self.assertEqual(self.did("release", "create"), [])
+                self.assertNotIn("create", self.steps())
+
+    def test_a_run_after_the_one_that_published_changes_nothing(self):
+        self.publish()
+        self.calls = []
+        said = self.publish()
+        self.assertIn("Uploaded 0 files to v1.2.3; 5 were already there.", said)
+        self.assertEqual(self.did("release"), [])
+        # That one can have stopped after it published, so this one is not silent.
+        self.assertEqual(re.findall("::warning::(.*)", said), [
+            "v1.2.3 was public before this run. If an earlier attempt of it stopped, what that one said still holds: read its log"])
+        self.assertIn("Warning: v1.2.3 was public before this run.", Path(self.env["GITHUB_STEP_SUMMARY"]).read_text())
+
+    def test_a_run_again_repeats_what_is_wrong(self):
+        self.marks = True
+        self.stops("Latest moved from v1.2.2 to v1.2.3")
+        self.assertRegex(self.publish(), "::warning::v1.2.3 is marked Latest, and the kit never does that.* gh release edit <its tag> --latest --repo o/r")
+        self.releases[0]["body"] = "Something else"
+        self.assertIn("::warning::the notes of v1.2.3 are not the ones it was given", self.publish())
 
     def test_what_a_person_does_meanwhile_counts(self):
         def writes():
@@ -1061,28 +1399,30 @@ class Publish(unittest.TestCase):
         def publishes():
             self.releases[0] |= {"draft": False, "body": "Out."}
 
-        warning = "::warning::v1.2.3 is still a draft"
-        for person, theirs, draft, body in (
-            (writes, False, False, "Read this first.\nMore."),
-            (holds_back, False, True, "Not yet."),
-            (publishes, False, False, "Out."),
-            (publishes, True, False, "Out."),
+        still, changed = "::warning::v1.2.3 is still a draft", "::warning::Somebody changed the notes of the draft v1.2.3."
+        for person, theirs, warning, draft, body in (
+            (writes, False, changed, False, "Read this first.\nMore."),
+            (holds_back, False, still, True, "Not yet."),
+            (publishes, False, None, False, "Out."),
+            (publishes, True, None, False, "Out."),
         ):
             with self.subTest(person.__name__, theirs=theirs):
-                self.meanwhile, self.releases = person, []
-                if theirs:
-                    self.releases = [{"tag_name": "v1.2.3", "draft": True, "assets": [], "body": "Notes",
-                                      "author": {"login": "somebody"}}]
-                self.assertEqual(warning in self.publish(), draft)
+                self.meanwhile, self.releases = person, [self.theirs()] if theirs else []
+                said = self.publish()
+                self.assertEqual([w for w in (still, changed) if w in said], [warning] if warning else [])
                 self.assertEqual((self.releases[0]["draft"], self.releases[0]["body"]), (draft, body))
         self.meanwhile, self.releases = lambda: self.releases.clear(), []
-        with self.assertRaisesRegex(publish.Refused, "deleted while this ran"):
-            self.publish()
+        self.stops("GitHub does not show the release v1.2.3. There is no release v1.2.3.")
 
     def test_a_release_is_not_published_without_its_tag(self):
-        self.publish()
-        for step in ("create", "edit"):
-            self.assertIn("--verify-tag", self.did("release", step)[0])
+        # It is deleted after the last look at it. GitHub would make a new one, of
+        # whatever is newest in the repository then.
+        for step, there in (("create", []), ("edit", [True])):
+            with self.subTest(step):
+                self.setUp()
+                self.untagged = step
+                self.stops("tag v1.2.3 doesn't exist")
+                self.assertEqual([r["draft"] for r in self.releases], there)
 
     def test_a_draft_that_is_not_the_kit_s_stays_one(self):
         bot, person = "github-actions[bot]", "somebody"
@@ -1096,43 +1436,56 @@ class Publish(unittest.TestCase):
             ("without notes", bot, None),
         ):
             with self.subTest(why):
-                self.calls = []
-                self.releases = [{"tag_name": "v1.2.3", "draft": True, "assets": [], "body": body,
-                                  "author": {"login": login}}]
+                self.calls, self.releases = [], [self.theirs(body, login)]
                 self.assertIn("::warning::v1.2.3 is still a draft", self.publish())
-                self.assertEqual([c[1] for c in self.did("release")], ["upload"])
+                self.assertEqual(self.steps(), ["upload", "upload"])
                 self.assertEqual((self.releases[0]["draft"], self.releases[0]["body"]), (True, body))
                 self.assertEqual(len(self.releases[0]["assets"]), 5)
 
-    def test_a_published_file_stops_everything(self):
-        self.releases = [{"tag_name": "v1.2.3", "draft": False, "assets": [
-            {"id": 1, "name": self.names[0], "state": "uploaded", "digest": "sha256:00"}]}]
-        with self.assertRaises(publish.Refused):
-            self.publish()
-        self.assertEqual(self.did("release") + self.did("api", "--method"), [])
+    def test_a_different_file_stops_everything(self):
+        for draft, shown in ((False, "PUBLIC"), (True, "a draft")):
+            for state in ("uploaded", "starter"):
+                with self.subTest(draft=draft, state=state):
+                    self.calls = []
+                    self.releases = [self.theirs(publish.mark(SHA), "github-actions[bot]", draft, [self.asset(self.names[0], state=state)])]
+                    self.stops(f"already has different files .*{self.names[0]}.* v1.2.3 is {shown}")
+                    self.assertEqual(self.did("release") + self.did("api", "--method"), [])
 
     def test_a_moved_tag_or_an_unexpected_file_stops_everything(self):
         self.tag_sha = "c" * 40
-        with self.assertRaises(publish.Refused):
-            self.publish()
+        self.stops("the tag v1.2.3 was moved")
         self.tag_sha = SHA
-        (self.folder / "extra.exe").write_text("")
-        with self.assertRaises(publish.Refused):
-            self.publish()
+        (self.folder / "extra.exe").write_text("more")
+        self.stops("expected .* found")
+        (self.folder / "extra.exe").unlink()
+        (self.folder / self.names[2]).write_text("")
+        self.stops(f"empty: {self.names[2]}. There is no release v1.2.3.")
         self.assertEqual(self.did("release"), [])
 
+    def test_a_tag_that_is_moved_while_the_files_go_up_is_not_published(self):
+        self.meanwhile = lambda: setattr(self, "tag_sha", "c" * 40)
+        self.stops("the tag v1.2.3 was moved while this ran. v1.2.3 is a draft")
+        self.assertNotIn("edit", self.steps())
+
+    def test_it_says_so_if_github_does_not_answer_after_it_stopped(self):
+        self.tag_sha = "c" * 40
+        with mock.patch.object(publish, "find_release", side_effect=[None] * publish.LOOKS + [publish.Refused("two")]):
+            self.stops("GitHub does not say what state v1.2.3 is in: look at it now.")
+
     def test_waiting_ends_when_it_is_published_or_has_failed(self):
-        self.env["WAIT"] = "true"
+        self.env |= {"WAIT": "true", "NOTES": ""}
 
         def published(_):
-            self.releases = [{"tag_name": "v1.2.3", "draft": False, "assets": []}]
+            self.releases = [self.theirs(draft=False)]
 
-        self.publish(sleep=published)
-        self.assertEqual([c[1] for c in self.did("release")], ["upload"])
+        said = self.publish(sleep=published)
+        self.assertIn("NOT marked Latest: that is still v1.2.2.", said)
+        self.assertNotIn("::warning::", said)
+        self.assertEqual(self.steps(), ["upload", "upload"])
+        self.assertEqual(self.releases[0]["body"], "Notes")
         self.releases, self.calls = [], []
         self.runs = [{"status": "completed", "conclusion": "failure"}]
-        with self.assertRaisesRegex(publish.Refused, "failed"):
-            self.publish()
+        self.stops("release.yml failed")
         self.assertEqual(self.did("release"), [])
 
 
