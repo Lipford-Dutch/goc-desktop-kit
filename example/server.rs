@@ -200,6 +200,15 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
             "/save-cut-once" => cut_off_once(&mut stream),
+            "/no-answer" => {}
+            "/slow" => {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                reply(&mut stream, "200 OK", PAGE);
+            }
+            "/very-slow" => {
+                std::thread::sleep(std::time::Duration::from_secs(20));
+                reply(&mut stream, "200 OK", PAGE);
+            }
             _ => reply(&mut stream, "200 OK", PAGE),
         });
     }

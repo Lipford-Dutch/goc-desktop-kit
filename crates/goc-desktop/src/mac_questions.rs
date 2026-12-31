@@ -64,6 +64,13 @@ struct Open {
     window: Retained<NSWindow>,
 }
 
+impl Open {
+    fn take_away(self) {
+        self.answer.give(false);
+        self.window.endSheet(&self.alert.window());
+    }
+}
+
 #[derive(Default)]
 struct Questions {
     open: Option<Open>,
@@ -72,9 +79,21 @@ struct Questions {
     left: Option<Instant>,
 }
 
-/// After the window was sent elsewhere, the old page is told "no" for so long
-/// or until the next one is there. Its next question would keep the window.
+/// After the window was sent elsewhere, the old page is told "no" until the next
+/// one is there: its next question would keep that from coming. If none comes,
+/// because it could not be loaded or is a place in the same page, the web view is
+/// not loading, and the page may ask again. It need not have begun to load at
+/// once, so this long it may in no case.
 const LEAVING: Duration = Duration::from_secs(1);
+/// And after this long it may in any case. A server that hangs up can leave the
+/// web view loading for a minute, and one that sends a little at a time for ever.
+/// The person sees the question then, and answers it.
+const LEAVING_ENDS: Duration = Duration::from_secs(10);
+
+/// If the old page may still not ask, so long after the window was sent elsewhere.
+fn is_leaving(since: Duration, loading: impl FnOnce() -> bool) -> bool {
+    since < LEAVING || (since < LEAVING_ENDS && loading())
+}
 
 thread_local! {
     /// Only the main thread's is used: WebKit and AppKit work on no other.
@@ -200,7 +219,12 @@ fn ask(webview: &WKWebView, message: &NSString, frame: &WKFrameInfo, kind: Kind,
         };
         let may = QUESTIONS.with_borrow_mut(|q| {
             let now = Instant::now();
-            let leaving = q.left.is_some_and(|at| now - at < LEAVING);
+            // SAFETY: WebKit's own object, on the main thread.
+            let loading = || unsafe { webview.isLoading() };
+            let leaving = q.left.is_some_and(|at| is_leaving(now - at, loading));
+            if !leaving {
+                q.left = None;
+            }
             q.open.is_none() && !leaving && q.patience.may_ask(&server, now)
         });
         if may {
@@ -308,8 +332,7 @@ pub fn leave(handle: &AppHandle) {
             open
         });
         if let Some(open) = open {
-            open.answer.give(false);
-            open.window.endSheet(&open.alert.window());
+            open.take_away();
         }
     };
     if MainThreadMarker::new().is_some() {
@@ -319,7 +342,35 @@ pub fn leave(handle: &AppHandle) {
     }
 }
 
-/// The window has another page now, which may ask. On the main thread.
+/// The window has another page now, which may ask. A question that is still open
+/// can only be the old page's. On the main thread.
 pub fn arrived() {
-    QUESTIONS.with_borrow_mut(|q| q.left = None);
+    let open = QUESTIONS.with_borrow_mut(|q| {
+        q.left = None;
+        // What the shell says itself is not the page's to take away.
+        q.open.take_if(|open| open.kind != Kind::Stopped)
+    });
+    if let Some(open) = open {
+        open.take_away();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_old_page_waits_for_the_next_one_but_not_for_ever() {
+        for (millis, loading, leaving) in [
+            (0, false, true),
+            (999, false, true),
+            (1_000, false, false),
+            (1_000, true, true),
+            (9_999, true, true),
+            (10_000, true, false),
+        ] {
+            let since = Duration::from_millis(millis);
+            assert_eq!(is_leaving(since, || loading), leaving, "{millis} {loading}");
+        }
+    }
 }

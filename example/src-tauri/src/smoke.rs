@@ -1041,21 +1041,16 @@ fn mac_questions(d: &Driver) -> Result<(), String> {
 
     a_page_asks_and_tells(d)?;
     five_messages(d)?;
-    question_and_view(d, "the form comes", "view-form", |d| {
-        goc_desktop::Desktop::of(&d.app)
-            .ok_or("no desktop")?
-            .choose_item("name")
-    })?;
-    d.js("document.getElementById('btn-app-form-close').click(); 0");
-    d.holds("the server's page is back", ON_SERVER)?;
-    question_and_view(
-        d,
-        "the list of servers comes",
-        "view-switcher",
-        choose_switch,
-    )?;
-    d.js("document.querySelector('.profile button').click(); 0");
-    d.holds("the server's page is back after that", ON_SERVER)?;
+    // Also when the window takes its time, and the page can ask once more.
+    for busy in [0, 5] {
+        form_over_question(d, busy)?;
+        d.js("document.getElementById('btn-app-form-close').click(); 0");
+        d.holds("the server's page is back", ON_SERVER)?;
+        servers_over_question(d, busy)?;
+        d.js("document.querySelector('.profile button').click(); 0");
+        d.holds("the server's page is back after that", ON_SERVER)?;
+    }
+    slow_page_over_question(d)?;
 
     for (what, asks, name, times) in [
         ("tells", "alert", "OK", 10),
@@ -1160,31 +1155,122 @@ fn five_messages(d: &Driver) -> Result<(), String> {
     said(d, "five messages in a row and a question are shown", "true")
 }
 
-/// The window goes to a view of the shell's while a page asks, which would ask
-/// again at once.
+/// Has the page ask, and ask again at once whatever it is told.
 #[cfg(target_os = "macos")]
-fn question_and_view(
+const STILL: &str = "window.__still = () => { if (!confirm('Still there?')) setTimeout(window.__still, 0); }; setTimeout(window.__still, 0); 0";
+
+/// The window goes to a view of the shell's while a page asks. The app does
+/// nothing else for `busy` seconds, as when macOS has to start a new process
+/// for the view.
+#[cfg(target_os = "macos")]
+fn view_over_question(
     d: &Driver,
     what: &str,
     view: &str,
+    busy: u64,
     open: impl FnOnce(&Driver) -> Result<(), String>,
 ) -> Result<(), String> {
-    d.js("window.__still = () => { if (!confirm('Still there?')) setTimeout(window.__still, 0); }; setTimeout(window.__still, 0); 0");
+    d.js(STILL);
     eventually("a page is asking", || {
         sheet_says(d).contains("Still there?")
     })?;
     let start = Instant::now();
     open(d)?;
-    d.until(&format!("{what} while a page asks"), VIEW, &view.into())?;
-    if boxes(d) != 0 {
-        return Err("the question is still on the window".into());
+    if busy > 0 {
+        d.app
+            .run_on_main_thread(move || thread::sleep(Duration::from_secs(busy)))
+            .map_err(|e| e.to_string())?;
     }
+    d.until(&format!("{what} while a page asks"), VIEW, &view.into())?;
+    question_is_gone(d, start, busy)
+}
+
+#[cfg(target_os = "macos")]
+fn question_is_gone(d: &Driver, start: Instant, busy: u64) -> Result<(), String> {
     let took = start.elapsed().as_millis();
+    if boxes(d) != 0 {
+        return Err(format!("the question is still there after {took} ms"));
+    }
     println!("smoke: that took {took} ms, and the question is gone");
-    if took > 5000 {
+    if took > u128::from(busy + 5) * 1000 {
         return Err("it waited for the question".into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn form_over_question(d: &Driver, busy: u64) -> Result<(), String> {
+    view_over_question(d, "the form comes", "view-form", busy, |d| {
+        goc_desktop::Desktop::of(&d.app)
+            .ok_or("no desktop")?
+            .choose_item("name")
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn servers_over_question(d: &Driver, busy: u64) -> Result<(), String> {
+    let what = "the list of servers comes";
+    view_over_question(d, what, "view-switcher", busy, choose_switch)
+}
+
+/// The next page is the server's, which takes 5 seconds to send it.
+#[cfg(target_os = "macos")]
+fn slow_page_over_question(d: &Driver) -> Result<(), String> {
+    let start = Instant::now();
+    d.js("window.open('/slow'); 0");
+    d.js(STILL);
+    d.holds(
+        "a slow page comes while the old one asks",
+        "location.pathname === '/slow'",
+    )?;
+    question_is_gone(d, start, 5)?;
+    // No other page comes: a place in this one, and one that cannot be loaded.
+    for path in ["/slow#there", "/no-answer"] {
+        d.js(&format!("window.open('{path}'); 0"));
+        // The web view mostly knows at once that nothing comes, but it can take it
+        // a minute. The page need not wait that long.
+        let start = Instant::now();
+        thread::sleep(Duration::from_millis(1500));
+        eventually(&format!("{path} is given up"), || {
+            !is_loading(d) || start.elapsed() > Duration::from_secs(11)
+        })?;
+        println!("smoke: that took {} ms", start.elapsed().as_millis());
+        ask(d, "confirm('Still here?')");
+        is_asked(d, &format!("a page that stayed can ask after {path}"))?;
+        answer(d, true);
+        said(d, "and gets its answer", "true")?;
+    }
+    // One that comes only after 20 seconds.
+    d.js("window.open('/very-slow'); 0");
+    thread::sleep(Duration::from_secs(5));
+    ask(d, "confirm('Still here?')");
+    said(d, "a page that is being left is told no", "false")?;
+    thread::sleep(Duration::from_secs(6));
+    ask(d, "confirm('Still here?')");
+    is_asked(d, "it can ask again if that takes long")?;
+    answer(d, true);
+    said(d, "and gets its answer", "true")?;
+    d.holds(
+        "the next page still comes",
+        "location.pathname === '/very-slow'",
+    )
+}
+
+/// If the web view is on its way to another page, as it says itself.
+#[cfg(target_os = "macos")]
+fn is_loading(d: &Driver) -> bool {
+    use objc2::{msg_send, runtime::AnyObject};
+    let (tell, told) = mpsc::channel();
+    if let Some(win) = d.app.get_webview_window("main") {
+        let _ = win.with_webview(move |webview| {
+            // SAFETY: WebKit's own object, on the main thread.
+            let loading: bool =
+                unsafe { msg_send![&*webview.inner().cast::<AnyObject>(), isLoading] };
+            let _ = tell.send(loading);
+        });
+    }
+    // No answer is not a "no".
+    told.recv_timeout(Duration::from_secs(5)).unwrap_or(true)
 }
 
 /// Chooses it in the menu bar, as a person does.

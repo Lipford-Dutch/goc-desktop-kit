@@ -200,7 +200,9 @@ what it leaves behind through its process group.
   local workspace and the server's address for another. Only the page of the
   server in use may ask, not a frame in it. The text is plain, at most 600
   characters and 6 lines. The answer is "no" if the window leaves the page or
-  the app quits. A page that goes on by itself, each time within half a second
+  the app quits, and a page that asks again while the next one is still loading
+  is answered "no" unseen, for 10 seconds at most. After that the person sees its
+  question again. A page that goes on by itself, each time within half a second
   of the last answer, is stopped after three times "no" or ten messages. The
   person is told so, and that the page can ask again 30 seconds later; until
   then its questions are answered with "no" unseen. Another server's pages are
