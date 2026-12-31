@@ -5,7 +5,10 @@ Usage: kill_opening.py <the app's program> <its folder> <with-app or next-start>
 An app promises one of two things in its caller: that its server ends with the
 app, or that the next start of the app ends one that was left. Five moments are
 tried, from the first process of the app's own to the first page. It can miss a
-fault that shows only sometimes."""
+fault that shows only sometimes.
+
+Only for a copy of the app that nobody uses, and once at a time: it first ends
+what runs from the folder, which would be another check's app too."""
 
 import contextlib
 import ctypes
@@ -86,7 +89,7 @@ processes = {"linux": linux, "darwin": macos, "win32": windows}[sys.platform]
 
 
 def ports(pids):
-    """Where these processes listen. Nobody else's port is ever asked for a page."""
+    """Where these processes listen. No other port is asked for a page."""
     pids = {str(pid) for pid in pids}
     if not pids:
         return set()
@@ -136,7 +139,10 @@ class App:
         return any(name.match(text) for name in self.names)
 
     def own(self):
-        """What the app started from its folder, also once it has another name."""
+        """What the app started from its folder, also once it has another name. On
+        macOS and Linux also what was started with the folder in its command line,
+        by whoever it was: a stranger's program that starts so during the check
+        counts too. It can fail the check and be asked for a page; it is not ended."""
         found = processes()
         for key, (path, line) in found.items():
             if key not in self.others and (self.has(path) or any(name.search(line) for name in self.names)):

@@ -1061,12 +1061,16 @@ impl Lifecycle {
         }
         self.log
             .line("not starting: a server from an earlier run still has its lock");
-        let (port, program) = match record {
-            Some(r) => (format!(" on port {}", r.port), r.program),
-            None => (String::new(), "the server".into()),
+        // Without a note nobody can say which one in the list it is.
+        let (port, quit) = match record {
+            Some(r) => (
+                format!(" on port {}", r.port),
+                format!("quit {} in {TASKS}, or ", r.program),
+            ),
+            None => Default::default(),
         };
         Err(format!(
-            "The local server from an earlier run is still running{port}. Wait a few seconds and press Retry. If this stays, quit {program} in {TASKS}, or restart the computer."
+            "The local server from an earlier run is still running{port}. Wait a few seconds and press Retry. If this stays, {quit}restart the computer."
         ))
     }
 
@@ -1854,7 +1858,7 @@ mod tests {
             // Without the note either.
             fs::remove_file(dir.0.join("config").join(RECORD_FILE)).unwrap();
             let why = lifecycle(&dir).stop_leftover(method).err().unwrap();
-            assert!(why.contains("still running. Wait"), "{why}");
+            assert_eq!(why, "The local server from an earlier run is still running. Wait a few seconds and press Retry. If this stays, restart the computer.");
 
             // Once it is gone, the start goes on.
             server.stop();
