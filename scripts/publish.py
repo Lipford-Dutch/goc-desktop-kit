@@ -39,6 +39,25 @@ class Refused(Exception):
     pass
 
 
+class MaybePublic(Refused):
+    """It stopped after publishing was tried. No answer of GitHub's shows for sure
+    that it did not work: a list can be behind, and an error can come after it."""
+
+
+# All that ends a run with a sentence. The last three: an answer that is not JSON,
+# or has something else in it.
+STOPS = (Refused, subprocess.CalledProcessError, ValueError, KeyError, TypeError)
+
+
+def words(why):
+    """What went wrong, in one line."""
+    if isinstance(why, subprocess.CalledProcessError):
+        why = f"{' '.join(why.cmd[:3])} failed: {why.stderr.strip()}"
+    elif not isinstance(why, Refused):
+        why = f"GitHub gave an answer that cannot be read ({type(why).__name__}: {why})"
+    return " ".join(str(why).split())
+
+
 def mark(sha):
     """The line in the notes of a draft that the kit made. It is not drawn, and
     is gone when the release is published."""
@@ -119,6 +138,17 @@ def find_release(repo, tag):
     return found[0] if found else None
 
 
+def look_for_release(repo, tag):
+    """The release, or None if GitHub goes on showing none. One look is not enough
+    to say so: a second draft would be made beside one that is only shown late."""
+    for look in range(LOOKS):
+        if look:
+            time.sleep(SECONDS_BETWEEN)
+        if release := find_release(repo, tag):
+            return release
+    return None
+
+
 def read_back(repo, tag, wanted, published=False):
     """The release, once GitHub shows it with these files."""
     for look in range(LOOKS):
@@ -175,10 +205,10 @@ def version(tag):
 
 
 def state(repo, tag):
-    """After it stopped: what can people see?"""
+    """After it stopped, and nothing was published: what can people see?"""
     try:
-        release = find_release(repo, tag)
-    except (Refused, subprocess.CalledProcessError, ValueError):
+        release = look_for_release(repo, tag)
+    except STOPS:
         return f"GitHub does not say what state {tag} is in: look at it now."
     if release is None:
         return f"There is no release {tag}."
@@ -217,23 +247,46 @@ def make_draft(repo, tag, sha, product, notes):
     return read_back(repo, tag, {})
 
 
-def publish_draft(repo, tag, sha, wanted, draft, given, latest):
-    """Makes the kit's own draft public, and looks if it is what it should be."""
+def publish_draft(repo, tag, sha, wanted, draft, given):
+    """Makes the kit's own draft public, and looks if it is what it should be.
+    Returns it, and which release was Latest before and is now."""
     if others := [a["name"] for a in draft["assets"] if a["name"] not in wanted]:
         raise Refused(f"other files are on the draft {tag}: {', '.join(others)}")
     notes = notes_of(draft)
     if notes != given:
         print(f"::warning::Somebody changed the notes of the draft {tag}. Theirs are kept.")
     check_tag(repo, tag, sha)
-    # Without --latest=false GitHub marks it.
-    gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false", "--verify-tag", "--notes", notes)
-    release = read_back(repo, tag, wanted, published=True)
-    now = latest_tag(repo)
-    if latest and now != latest:
-        raise Refused(f"Latest moved from {latest} to {now}. Put it back: gh release edit {latest} --latest --repo {repo}")
-    if notes_of(release) != notes:
-        raise Refused(f"the notes of {tag} are not the ones it was given")
-    return release
+    # As it is now: a person may have moved it while the files went up.
+    latest = latest_tag(repo)
+    try:
+        # Without --latest=false GitHub marks it. gh looks for the tag that --tag
+        # names, and without that --verify-tag does nothing here.
+        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false",
+           "--tag", tag, "--verify-tag", "--notes", notes)
+        release = read_back(repo, tag, wanted, published=True)
+        now = latest_tag(repo)
+        # Once more before the command to put it back is shown: a person may have.
+        if latest and now != latest and (now := latest_tag(repo)) != latest:
+            raise Refused(f"Latest moved from {latest} to {now} meanwhile. If no person did that, put it back: "
+                          f"gh release edit {latest} --latest --repo {repo}")
+        if notes_of(release) != notes:
+            raise Refused(f"the notes of {tag} are not the ones it was given")
+    except STOPS as why:
+        raise MaybePublic(words(why)) from why
+    return release, latest, now
+
+
+def public_before(repo, tag, given, release, now):
+    """The warnings about a release that was public before this run. An earlier
+    attempt can have published it and then stopped, and this one ends well."""
+    said = [f"{tag} was public before this run. If an earlier attempt of it stopped, what that one said still holds: "
+            "read its log"]
+    if notes_of(release) != given:
+        said.append(f"the notes of {tag} are not the ones it was given")
+    if now == tag:
+        said.append(f"{tag} is marked Latest, and the kit never does that. If no person did, mark the one before again: "
+                    f"gh release edit <its tag> --latest --repo {repo}")
+    return said
 
 
 def main(folder):
@@ -249,9 +302,10 @@ def main(folder):
     if env["WAIT"] == "true":
         release = wait_for_published(repo, tag, sha, env["RELEASE_WORKFLOW"])
     else:
-        release = find_release(repo, tag)
+        release = look_for_release(repo, tag)
     check_tag(repo, tag, sha)
-    latest = latest_tag(repo)
+    was_public = env["WAIT"] != "true" and release is not None and not release["draft"]
+    before = now = latest_tag(repo)
     if release is None:
         release = make_draft(repo, tag, sha, env["PRODUCT"], given)
 
@@ -264,24 +318,33 @@ def main(folder):
         # As it is now: somebody may have changed or published it meanwhile.
         release = read_back(repo, tag, then)
     if release["draft"] and is_ours(release, sha):
-        release = publish_draft(repo, tag, sha, wanted, release, given, latest)
+        release, before, now = publish_draft(repo, tag, sha, wanted, release, given)
+    elif not release["draft"]:
+        now = latest_tag(repo)
 
     said = f"Uploaded {len(missing)} files to {tag}; {len(wanted) - len(missing)} were already there. All were read back."
     if release["draft"]:
         print(f"::warning::{tag} is still a draft: it was not made by the kit for this commit, or was held back, "
               "so a person has to publish it. The installers are on it.")
         return f"{said} {tag} is still a draft, which a person has to publish."
-    return f"{said} {tag} is public. {about_latest(repo, tag, latest, latest_tag(repo))}"
+    said = f"{said} {tag} is public. {about_latest(repo, tag, before, now)}"
+    for warning in public_before(repo, tag, given, release, now) if was_public else []:
+        print(f"::warning::{warning}")
+        said += f"\n\nWarning: {warning}."
+    return said
 
 
 def run(folder):
     try:
         said = main(folder)
-    except (Refused, subprocess.CalledProcessError) as why:
-        if isinstance(why, subprocess.CalledProcessError):
-            why = f"{' '.join(why.cmd[:3])} failed: {why.stderr.strip()}"
-        why = " ".join(str(why).split())
-        sys.exit(f"::error::{why}. {state(os.environ['GITHUB_REPOSITORY'], os.environ['TAG'])}")
+    except STOPS as why:
+        repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["TAG"]
+        if isinstance(why, MaybePublic):
+            seen = (f"Publishing {tag} was tried, so it may be PUBLIC, whatever a list of releases shows. Open "
+                    f"https://github.com/{repo}/releases/tag/{tag} where you are not signed in: if it is there, it is public.")
+        else:
+            seen = state(repo, tag)
+        sys.exit(f"::error::{words(why)}. {seen}")
     print(said)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a", encoding="utf-8") as file:

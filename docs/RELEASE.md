@@ -211,7 +211,12 @@ cannot prove them:
   keep a part of the file under its name. Then the log has the command that deletes
   that one, for a person to run first.
 - **When it stops, it says what people can see:** no release, a draft, or a public
-  one.
+  one. If it stops after publishing was tried, it says that the release may be
+  public, whatever a list shows, and which page to open without being signed in.
+- **A release that was public before the run** gets a warning, except with
+  `wait_for_release`: "Re-run failed jobs" ends well after an attempt that
+  published and then stopped, but what that one said still holds. It also warns if
+  the notes are not the ones it was given, or if the release is marked "Latest".
 - **A release that the kit makes** is a draft until all five files are on it and
   read back. It is not published if any other file is on it. If the run breaks off
   before that, "Re-run failed jobs" finishes and publishes it. The kit knows its own draft by a hidden line in the notes that names the
@@ -221,7 +226,7 @@ cannot prove them:
   If somebody changed the notes of the kit's draft, theirs are kept, and the run
   says so.
 - **It is published without the "Latest" mark.** The run looks which release has it
-  before and after, and fails with the command that puts it back if it moved. Then
+  just before and after, and fails with the command that puts it back if it moved. Then
   a person downloads and opens the installers, reads the version inside, and only
   then runs the command in the run's summary. Until that, `releases/latest` leads
   to the older version on purpose. Make no other edit of the release before that:

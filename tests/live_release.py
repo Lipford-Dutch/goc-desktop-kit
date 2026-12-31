@@ -102,7 +102,7 @@ class Rehearse(unittest.TestCase):
     def test_as_if_the_kit_made_it(self):
         said = self.rehearse(REPO, wait="false")
         self.assertIn("Publishing would create: --draft --verify-tag\n", said)
-        self.assertIn("Publishing would edit: --draft=false --latest=false --verify-tag\n", said)
+        self.assertIn("Publishing would edit: --draft=false --latest=false --tag --verify-tag\n", said)
 
     def test_a_workflow_that_is_not_there_fails(self):
         with self.assertRaises(publish.subprocess.CalledProcessError) as failed:
