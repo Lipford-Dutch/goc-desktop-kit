@@ -233,7 +233,9 @@ what it leaves behind through its process group.
   that the server still runs, on which port, and which program to quit. If the app
   dies before it could note it, the server never runs. On macOS and Linux it is
   gone then. On Windows it stays, held and without the lock, until the computer is
-  restarted: the next start works, but an update may find its file in use.
+  restarted: the next start works, but an update may find its file in use. If the
+  note cannot be written, as on a full disk, the server runs all the same, nobody
+  is told, and after a crash the next start says that it still runs.
   If the command is a script that becomes another program, `Launch::program` says
   what a person will find in the list of processes. On a file system without file
   locks, as some network folders are, the local workspace does not start and the
