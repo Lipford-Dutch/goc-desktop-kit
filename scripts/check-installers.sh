@@ -4,12 +4,13 @@
 # Usage: check-installers.sh <folder of installers> <out> [describe]
 # With `describe` it only writes what is in them: a release from before a rule
 # may break it. Otherwise these must be set:
-# VERSION: what they must be. SIGNED: true if they must have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
-# that starts its server from a folder of installed files. SERVER_VERSION: the
-# app's script that prints the version of the server in such a folder. SERVER_IS:
-# what that must be. OWN_SHELL: true if the app does not use the kit's crate, so
-# its program cannot be asked. ENTITLEMENTS: what its Mac programs must
-# have, as entitlements.py read it.
+# VERSION: what they must be. SIGNED: true if they must have a valid signature.
+# PRODUCT: the app's name. BOOT_CHECK: the app's script that starts its server
+# from a folder of installed files. SERVER_VERSION: the app's script that prints
+# the version of the server in such a folder. SERVER_IS: what that must be.
+# OWN_SHELL: true if the app does not use the kit's crate, so its program cannot
+# be asked. OLDEST: the oldest system it must run on, as check_oldest.py takes it.
+# ENTITLEMENTS: what its Mac programs must have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
 dist="$1" out="$2" checking=true
@@ -71,6 +72,7 @@ check_programs() {
   # A tag has a "v", which a server may leave out.
   check_version "${said#v}" "the server in $3" "${SERVER_IS#v}"
   python3 "$(dirname "$0")/check_links.py" "$1" "$2/resources"
+  python3 "$(dirname "$0")/check_oldest.py" "$1"
   echo "Starting the server from $2"
   if [ "$(uname -s)" = Darwin ]; then
     # As on a Mac without Homebrew, which a library opened while the server
@@ -133,6 +135,9 @@ for dmg in "$dist"/*.dmg; do
     for key in CFBundleShortVersionString CFBundleVersion; do
       check_version "$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")" "$key in $name"
     done
+    # What macOS tells a person whose Mac is older.
+    minimum="$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")"
+    [ "$minimum" = "$OLDEST" ] || fail "$name says it needs macOS '$minimum', not $OLDEST"
     ask_program "$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" "$name"
     codesign --verify --deep --strict "$app"
     python3 "$(dirname "$0")/entitlements.py" check "$app"

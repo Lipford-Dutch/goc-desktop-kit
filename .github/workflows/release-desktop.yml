@@ -94,6 +94,20 @@ jobs:
       signed: ${{ steps.meta.outputs.signed }}
       # Handed on from here, before any of the app's code has run.
       entitlements: ${{ steps.entitlements.outputs.plist }}
+      # The oldest systems that apps run on, for all apps, and only here.
+      # Everything is built there: what a package manager brings is made for the
+      # system it is brought to. docs/RELEASE.md says what an app's page says.
+      macos: '15.0'
+      macos-runner: macos-15
+      ubuntu: '24.04'
+      ubuntu-runner: ubuntu-24.04
+      # Windows 10. GitHub has none, so this is the oldest that it does have.
+      windows: '10.0'
+      windows-runner: windows-2025
+      # The newest, for what an AppImage brings from the oldest.
+      newest-ubuntu: '26.04'
+      # How the window looks comes from the SDK its program is built with.
+      xcode: /Applications/Xcode_26.3.app
     steps:
       - name: Check out the kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,8 +198,10 @@ jobs:
   build-macos:
     name: Build (macOS)
     needs: meta
-    runs-on: macos-latest
+    runs-on: ${{ needs.meta.outputs.macos-runner }}
     timeout-minutes: 60
+    env: # For the app's server too.
+      MACOSX_DEPLOYMENT_TARGET: ${{ needs.meta.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -212,7 +228,11 @@ jobs:
           }
       - name: Build
         working-directory: ${{ inputs.desktop_dir }}
-        run: tauri build --target aarch64-apple-darwin --bundles app -- --locked
+        env:
+          DEVELOPER_DIR: ${{ needs.meta.outputs.xcode }}/Contents/Developer
+        run: |
+          minimum="{\"bundle\":{\"macOS\":{\"minimumSystemVersion\":\"$MACOSX_DEPLOYMENT_TARGET\"}}}"
+          tauri build --target aarch64-apple-darwin --bundles app --config "$minimum" -- --locked
       - name: Pack
         env:
           DESKTOP_DIR: ${{ inputs.desktop_dir }}
@@ -229,7 +249,7 @@ jobs:
   build-windows:
     name: Build (Windows)
     needs: meta
-    runs-on: windows-latest
+    runs-on: ${{ needs.meta.outputs.windows-runner }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -279,7 +299,7 @@ jobs:
   build-linux:
     name: Build (Linux)
     needs: meta
-    runs-on: ubuntu-latest
+    runs-on: ${{ needs.meta.outputs.ubuntu-runner }}
     timeout-minutes: 60
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -340,7 +360,7 @@ jobs:
   sign-macos:
     name: Sign and notarize (macOS)
     needs: [meta, build-macos]
-    runs-on: macos-latest
+    runs-on: ${{ needs.meta.outputs.macos-runner }}
     timeout-minutes: 60
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -385,7 +405,7 @@ jobs:
   sign-windows:
     name: Sign (Windows)
     needs: [meta, build-windows]
-    runs-on: windows-latest
+    runs-on: ${{ needs.meta.outputs.windows-runner }}
     timeout-minutes: 30
     outputs:
       artifact: ${{ steps.upload.outputs.artifact-id }}
@@ -460,11 +480,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: macos, os: macos-latest }
-          - { platform: windows, os: windows-latest }
-          - { platform: linux, os: ubuntu-latest }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+          - { platform: macos, system: macos }
+          - { platform: windows, system: windows }
+          - { platform: linux, system: ubuntu }
+    runs-on: ${{ needs.meta.outputs[format('{0}-runner', matrix.system)] }}
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -491,7 +511,7 @@ jobs:
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          xargs sudo apt-get install -y < scripts/desktop-libraries.txt
+          xargs sudo apt-get install -y xvfb < scripts/desktop-libraries.txt
       - name: Check the installers
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -502,7 +522,29 @@ jobs:
           SERVER_VERSION: app/${{ inputs.desktop_dir }}/server-version.sh
           SERVER_IS: ${{ needs.meta.outputs.server }}
           OWN_SHELL: ${{ inputs.own_shell }}
+          OLDEST: ${{ needs.meta.outputs[matrix.system] }}
         run: bash scripts/check-installers.sh dist-desktop described
+      - name: Start the app, and wait for its page (macOS)
+        if: matrix.platform == 'macos'
+        run: bash scripts/start-macos.sh dist-desktop/*.dmg
+      - name: Start the app, and wait for its page (Windows)
+        if: matrix.platform == 'windows'
+        env:
+          PRODUCT: ${{ inputs.product }}
+        run: pwsh -NoProfile -File scripts/start-windows.ps1 dist-desktop/*-setup.exe
+      - name: Start each package in the oldest and the newest Ubuntu
+        if: matrix.platform == 'linux'
+        env:
+          OLDEST: ${{ needs.meta.outputs.ubuntu }}
+          NEWEST: ${{ needs.meta.outputs.newest-ubuntu }}
+        # -ac: a program in a container may use the screen.
+        run: |
+          start() { xvfb-run -a -s '-ac -screen 0 1280x800x24' bash scripts/start-linux.sh "$@"; }
+          for system in "$OLDEST" "$NEWEST"; do
+            start dist-desktop/*.deb "$system"
+            start dist-desktop/*.AppImage "$system"
+          done
+          start dist-desktop/*.deb "$OLDEST" bare
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''
         env:

@@ -12,15 +12,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parent.parent / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
+import check_oldest  # noqa: E402
 import entitlements  # noqa: E402
 import publish  # noqa: E402
 import rehearse  # noqa: E402
@@ -62,6 +65,252 @@ class CheckLinks(unittest.TestCase):
         # The Visual C++ runtime is on build machines, not on every computer.
         self.assertEqual(
             self.found(check_links.windows, loads, files=files), ["VCRUNTIME140.dll", "gone.dll", "C:\\x\\y.dll"])
+
+
+class CheckOldest(unittest.TestCase):
+    def found(self, check, said, oldest, content=b"", names=()):
+        with tempfile.TemporaryDirectory() as tmp:
+            file = Path(tmp) / "server"
+            file.write_bytes(content)
+            with mock.patch.object(check_oldest, "output", lambda *c: "Mach-O" if c[0] == "file" else said(c[-1])):
+                return list(check(file, names, oldest))
+
+    def test_macos(self):
+        new = "      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform {}\n    minos {}\n      sdk 26.2\n"
+        old = "      cmd LC_VERSION_MIN_MACOSX\n  cmdsize 16\n  version {}\n      sdk 10.15\n"
+        for loads in (new.format(1, "15.0"), new.format("MACOS", "11.0"), old.format("10.13"), new.format(2, "17.0"), ""):
+            self.assertEqual(self.found(check_oldest.mac, lambda _: loads, "15.0"), [], loads)
+        for loads in (new.format(1, "15.4"), new.format("MACOS", "26.0"), old.format("15.1"),
+                      new.format(1, "11.0") + new.format(1, "26.0")):
+            self.assertEqual(len(self.found(check_oldest.mac, lambda _: loads, "15.0")), 1, loads)
+
+    def test_linux(self):
+        system = """
+Version definition section '.gnu.version_d' contains 3 entries:
+  000000: Rev: 1  Flags: BASE  Index: 1  Cnt: 1  Name: libc.so.6
+  0x001c: Rev: 1  Flags: none  Index: 2  Cnt: 1  Name: GLIBC_2.38
+  0x0038: Rev: 1  Flags: WEAK  Index: 3  Cnt: 1  Name: GLIBC_2.39
+"""
+        program = """
+Version needs section '.gnu.version_r' contains 2 entries:
+  000000: Version: 1  File: libc.so.6  Cnt: 3
+  0x0010:   Name: GLIBC_2.39  Flags: none  Version: 4
+  0x0020:   Name: GLIBC_2.44  Flags: WEAK  Version: 3
+  0x0030:   Name: GLIBC_2.43  Flags: none  Version: 2
+  0x0040: Version: 1  File: libown.so.1  Cnt: 1
+  0x0050:   Name: OWN_9  Flags: none  Version: 5
+"""
+        elf = b"\x7fELF" + bytes(14) + (62).to_bytes(2, "little")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("libc.so.6", "libown.so.1"):
+                (Path(tmp) / name).write_text("")
+            with mock.patch.object(check_oldest, "LIBRARIES", [Path(tmp)]):
+                def found(names, content=elf):
+                    said = lambda file: program if file.endswith("server") else system
+                    return self.found(check_oldest.linux, said, "24.04", content, names)
+                self.assertEqual(found({"libown.so.1"}), ["GLIBC_2.43 of libc.so.6"])
+                self.assertEqual(found(()), ["GLIBC_2.43 of libc.so.6", "OWN_9 of libown.so.1"])
+                # A program for another processor is not for this system at all.
+                self.assertEqual(found((), elf[:18] + b"\xb7\0"), [])
+
+    def test_windows(self):
+        def program(system, subsystem):
+            data = bytearray(0x200)
+            data[:2], data[0x3C], data[0x80:0x84] = b"MZ", 0x80, b"PE\0\0"
+            for at, version in ((40, system), (48, subsystem)):
+                for n, part in enumerate(version):
+                    data[0x98 + at + 2 * n] = part
+            return bytes(data)
+        for asked, count in (((6, 0), (6, 2)), 0), (((10, 0), (10, 0)), 0), (((6, 0), (10, 1)), 1), (((11, 0), (6, 0)), 1):
+            self.assertEqual(len(self.found(check_oldest.windows, None, "10.0", program(*asked))), count, asked)
+
+
+class AskPage(unittest.TestCase):
+    """CI runs these on each system too."""
+
+    PAGE = (200, "text/html; charset=utf-8", b"""<link rel="icon" href="icon.svg"><link rel=canonical href=/no>
+<link rel="stylesheet" href="/app.css"><script src="/app.js"></script><img src="https://example.com/far.png">
+<img src="data:image/png;base64,AA">""")
+    FILES = {"/icon.svg": (200, "image/svg+xml", b"x"), "/app.css": (200, "text/css", b"x"),
+             "/app.js": (200, "text/javascript", b"x")}
+
+    def ask(self, answers):
+        """Its exit code and what it says about a server with these answers."""
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, kind, body = answers.get(self.path, (404, "text/html", b"no"))
+                if self.path == "/signed-in" and "seen=1" not in self.headers.get("Cookie", ""):
+                    status = 500
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", kind)
+                    self.send_header("Set-Cookie", "seen=1")
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server, ThreadingHTTPServer(("127.0.0.1", 0), Server) as gone:
+            gone.server_close()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            done = subprocess.run([sys.executable, SCRIPTS / "ask_page.py", str(gone.server_port), str(server.server_port)],
+                                  capture_output=True, text=True, check=False)
+            server.shutdown()
+        self.assertEqual(done.stderr, "")
+        return done.returncode, done.stdout
+
+    def test_a_page_with_its_files(self):
+        for first in ({"/": self.PAGE}, {"/": (302, "/setup", b""), "/setup": self.PAGE},
+                      {"/": (302, "/signed-in", b""), "/signed-in": self.PAGE}):
+            code, said = self.ask(self.FILES | first)
+            self.assertEqual(code, 0, said)
+            self.assertIn("the 3 files it names", said)
+            self.assertNotIn("NOTE", said)
+
+    def test_a_page_that_names_no_file(self):
+        for page in (b"<title>App</title><p>Hello", b"Hello", b"<body><div id=root></div></body>"):
+            code, said = self.ask({"/": (200, "text/html", page)})
+            self.assertEqual(code, 0, said)
+            self.assertIn("\nNOTE: ", said)
+
+    def test_an_empty_page(self):
+        for page in (b"", b" \n", b"<!DOCTYPE html><html><head><title>App</title><link rel=stylesheet href=/app.css>"
+                     b"<style>p {}</style><script src=/app.js></script></head>\n<body>\n</body></html>"):
+            code, said = self.ask(self.FILES | {"/": (200, "text/html", page)})
+            self.assertEqual(code, 1, said)
+            self.assertIn("the page is empty", said)
+
+    def test_every_kind_of_file(self):
+        for tag in ("<script src=/x></script>", "<img src=/x>", "<link rel=stylesheet href=/x>", "<link rel=icon href=/x>",
+                    "<link rel=modulepreload href=/x>", "<link rel=preload href=/x>", "<link rel=manifest href=/x>"):
+            code, said = self.ask({"/": (200, "text/html", f"{tag}<p>Hello".encode())})
+            self.assertEqual(code, 1, tag)
+            self.assertIn("/x, which answers 404", said)
+
+    def test_a_page_that_is_broken(self):
+        for answers, why in (
+            ({"/": (500, "text/html", b"")}, "/ answers 500"),
+            ({"/": (302, "/setup", b""), "/setup": (500, "text/html", b"")}, "/setup answers 500"),
+            ({"/": (302, "/setup", b"")}, "/setup answers 404"),
+            ({"/": (302, "http://example.com/", b"")}, "leads away"),
+            ({"/": (302, "/", b"")}, "for ever"),
+            (self.FILES | {"/": self.PAGE, "/app.css": (404, "text/css", b"")}, "/app.css, which answers 404"),
+        ):
+            code, said = self.ask(answers)
+            self.assertEqual(code, 1, said)
+            self.assertIn(why, said)
+
+    def test_no_page_yet(self):
+        for answer in ((403, "text/html", b""), (503, "text/html", b""), (200, "application/json", b"{}")):
+            self.assertEqual(self.ask({"/": answer}), (2, ""))
+
+
+class StartScripts(unittest.TestCase):
+    """What the start scripts make of an app's answers. The system's own programs
+    are stand-ins that say the app and its window are there. The server is real."""
+
+    LINUX = {
+        "sudo": 'shift 4; exec "$@"',  # nsenter -t <process> -n
+        "docker": """case "$*" in
+  run*) echo box ;;
+  *State.Running*) echo true ;;
+  *State.Pid*) echo 1 ;;
+  *"test -e /tmp/ended") exit 1 ;;
+  *"cat /proc/net/tcp") printf '0: 0100007F:%04X 0:0 0A 0\\n' "$PORT" ;;
+esac""",
+    }
+    MACOS = {
+        "hdiutil": "", "ditto": "", "open": "", "sw_vers": "echo 15.0",
+        "pgrep": '[ "$1" != -f ] || echo "$APP"',
+        "lsof": 'echo "n127.0.0.1:$PORT"',
+    }
+    WINDOWS = """
+function Get-Item { [pscustomobject]@{ FullName = "x"; Name = "App-setup.exe" } }
+function Start-Process { [pscustomobject]@{ ExitCode = 0; HasExited = $false; Id = 1; StartTime = Get-Date } }
+function Get-ItemProperty { [pscustomobject]@{ DisplayName = $env:PRODUCT; InstallLocation = "x" } }
+function Get-ChildItem { [pscustomobject]@{ FullName = "x"; Name = "app.exe" } }
+function Get-CimInstance {
+  [pscustomobject]@{ ProcessId = 1; ParentProcessId = 0; Name = "app.exe"; Caption = "Windows" }
+  if ($args[0] -eq "Win32_Process") { [pscustomobject]@{ ProcessId = 2; ParentProcessId = 1; Name = "msedgewebview2.exe" } }
+}
+function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = 1; LocalPort = $env:PORT } }
+function Stop-Process {}
+function Start-Sleep {}
+function python { & $env:PYTHON @args }
+& $env:SCRIPT x
+exit $LASTEXITCODE
+"""
+
+    def start(self, system, *answers):
+        """Its exit code and what it says about a server with these answers to
+        `/`, one after the other. After the last one it hangs up."""
+        left = list(answers)
+
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if not left:
+                    return
+                status, body = left.pop(0)
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            env = os.environ | {"PORT": str(server.server_port), "APP": str(app.pid), "HOME": tmp, "PRODUCT": "App"}
+            if system == "windows":
+                (Path(tmp) / "test.ps1").write_text(self.WINDOWS)
+                command = ["pwsh", "-NoProfile", "-File", f"{tmp}/test.ps1"]
+                env |= {"PYTHON": sys.executable, "SCRIPT": str(SCRIPTS / "start-windows.ps1")}
+            else:
+                stands_in = {"linux": self.LINUX, "macos": self.MACOS}[system] | {"sleep": ""}
+                for name, script in stands_in.items():
+                    (Path(tmp) / name).write_text(f"#!/bin/bash\n{script}\n")
+                    (Path(tmp) / name).chmod(0o755)
+                command = ["bash", SCRIPTS / f"start-{system}.sh", f"{tmp}/App.file", "24.04"]
+                env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
+            try:
+                done = subprocess.run(command, env=env, capture_output=True, text=True, check=False, timeout=100)
+            finally:
+                app.kill()
+                app.wait()
+                server.shutdown()
+        return done.returncode, done.stdout + done.stderr
+
+    def check(self, system):
+        good, bad = (200, b"<p>Hello"), (500, b"")
+        for answers, code, says in (
+            ((good, good), 0, "it runs. http"),
+            ((bad,), 1, "it does not run. The app's page is broken: http"),
+            ((good,), 1, "it does not run. It had a page, but not 5 seconds later."),
+            ((good, bad), 1, "5 seconds later. The app's page is broken: http"),
+        ):
+            with self.subTest(system=system, answers=answers):
+                ended, said = self.start(system, *answers)
+                self.assertIn(says, said)
+                self.assertEqual(ended, code, said)
+                self.assertEqual("it runs" in said, code == 0, said)
+
+    @unittest.skipUnless(sys.platform == "linux", "needs a newer bash than macOS has")
+    def test_linux(self):
+        self.check("linux")
+
+    @unittest.skipIf(sys.platform == "win32", "needs bash")
+    def test_macos(self):
+        self.check("macos")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_windows(self):
+        self.check("windows")
 
 
 class Entitlements(unittest.TestCase):
@@ -261,7 +510,8 @@ while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
 mkdir -p "$m/App.app/Contents/MacOS"; ln -s /Applications "$m/Applications"
 """ + PROGRAM % (("$m/App.app/Contents/MacOS/app",) * 2),
         "plutil": """case "$2" in
-CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;; *) echo app ;; esac""",
+CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;;
+LSMinimumSystemVersion) echo "${MINIMUM-15.0}" ;; *) echo app ;; esac""",
         "sandbox-exec": "exit 0",
         "pwsh": 'mkdir -p "$TARGET"; touch "$TARGET/uninstall.exe"; ' + PROGRAM % (("$TARGET/app.exe",) * 2)
         + """; printf 'version installer: %s\\r\\nversion program: %s\\r\\n' "${INSTALLER-1.2.3}" "${INSTALLED-1.2.3}" """,
@@ -279,9 +529,10 @@ CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BU
             (tmp / "boot.sh").write_text("exit 0\n")
             (tmp / "server.sh").write_text(server + "\n")
             env |= {
-                "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(), "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
+                "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(),
+                "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
                 "BOOT_CHECK": str(tmp / "boot.sh"), "SERVER_VERSION": str(tmp / "server.sh"),
-                "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+                "OLDEST": "15.0", "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
             }
             done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
                                   env=env, capture_output=True, text=True, check=False)
@@ -308,6 +559,12 @@ CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BU
                     self.assertNotEqual(code, 0)
                     self.assertIn(f"is version '{version}', not 1.2.3", error)
         self.assertNotEqual(self.check("Linux", OTHER_BUILD="1")[0], 0)
+
+    def test_the_app_says_which_macos_it_needs(self):
+        for minimum in ("10.13", "26.0", ""):
+            code, error, _ = self.check("Darwin", MINIMUM=minimum)
+            self.assertNotEqual(code, 0)
+            self.assertIn(f"says it needs macOS '{minimum}', not 15.0", error)
 
     def test_an_app_with_its_own_shell_is_not_started(self):
         for system in ("Linux", "Darwin", "MINGW64_NT"):
@@ -719,7 +976,7 @@ else
 fi
 if [ "$1" = --version ]; then
   case "${FAIL-}" in
-    "--version stays") sleep 60 ;;
+    "--version stays") sleep 120 ;;
     "--version failed") echo 0.0.9 ;;
     "--version starts") echo 0.1.0; mkdir -p "$data" ;;
     *) echo 0.1.0 ;;

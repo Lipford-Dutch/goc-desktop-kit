@@ -40,6 +40,11 @@ in the time the app gives:
 A server with work to hand back on Windows needs one of the last two. Puma's
 control server is a `Request` with the path `/stop?token=`.
 
+**Only with `CloseInput` does the server end when the app does not end well,**
+for example when it crashes or is killed: the system closes the input then. With
+the other two nobody is left to ask, and the server goes on running until the app
+is started again, which stops it first.
+
 Plugins and commands only one app has go in through `Shell::extend`.
 
 ### Before the server
