@@ -91,7 +91,9 @@ for ((i = 0; i < 120; i++)); do
   answer="$(ask)" || code=$?
   [ "$code" -ne 1 ] || { said="$answer" && break; }
   if [ "$code" -eq 0 ] && has_window; then
-    sleep 5 # Long enough for one of them to end again.
+    sleep 5 # Long enough for the app, its window or its server to end again.
+    again="$(ask)" || code=$?
+    [ "$code" -eq 0 ] || { said="It had a page, but not 5 seconds later. $again" && break; }
     if has_window; then
       echo "$what: it runs. $answer"
       exit 0

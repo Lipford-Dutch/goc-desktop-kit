@@ -47,9 +47,9 @@ jobs:
       - name: Test the scripts with the bash of macOS
         if: runner.os == 'macOS'
         run: PATH="/bin:$PATH" python3 -m unittest discover tests
-      - name: Test on Windows how a program and a page are asked
+      - name: Test on Windows how a program and a page are asked, and an app started
         if: runner.os == 'Windows'
-        run: python3 -m unittest tests.test_scripts.Ask tests.test_scripts.AskPage
+        run: python3 -m unittest tests.test_scripts.Ask tests.test_scripts.AskPage tests.test_scripts.StartScripts
       - name: Install Linux libraries
         if: runner.os == 'Linux'
         run: |

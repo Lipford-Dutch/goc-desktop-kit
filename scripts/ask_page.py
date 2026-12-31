@@ -2,8 +2,8 @@
 
 Usage: ask_page.py <port>…
 
-The page is what `/` leads to on the same address, and it must be there with
-every script, style and picture that it names. Ends with 0 if so, with 1 if it
+The page is what `/` leads to on the same address. It must have something in it,
+and every script, style and picture that it names must be there. Ends with 0 if so, with 1 if it
 is broken, and with 2 if none of the ports has a page yet: ask again."""
 
 import sys
@@ -16,6 +16,8 @@ from urllib.parse import urljoin, urlsplit
 
 REDIRECTS = {301, 302, 303, 307, 308}
 LINKS = {"stylesheet", "icon", "modulepreload", "preload", "manifest"}
+# What a page can have and still show nothing, if it comes before the body.
+HEAD = {"html", "head", "title", "base", "meta", "link", "style", "script", "noscript", "template"}
 
 
 class Broken(Exception):
@@ -27,14 +29,28 @@ class Stay(urllib.request.HTTPRedirectHandler):
         return None
 
 
-class Names(HTMLParser):
-    """The files a page names."""
+class Page(HTMLParser):
+    """The files a page names, and if there is anything in its body."""
 
     def __init__(self):
         super().__init__()
         self.found = []
+        self.inside = None
+        self.in_body = self.has_content = False
+
+    def handle_data(self, data):
+        if data.strip() and self.inside not in HEAD - {"html", "head"}:
+            self.has_content = True
+
+    def handle_endtag(self, tag):
+        self.inside = None
 
     def handle_starttag(self, tag, attrs):
+        self.inside = tag
+        if tag == "body":
+            self.in_body = True
+        elif self.in_body or tag not in HEAD:
+            self.has_content = True
         attrs = dict(attrs)
         name = attrs.get("src") if tag in ("script", "img") else None
         if tag == "link" and LINKS & set((attrs.get("rel") or "").lower().split()):
@@ -75,14 +91,19 @@ def ask(port):
         raise Broken(f"{url} answers {status}")
     if headers.get_content_type() != "text/html":
         return None
-    names = Names()
-    names.feed(body.decode(headers.get_content_charset("utf-8"), "replace"))
-    files = {urljoin(url, name) for name in names.found}
+    page = Page()
+    page.feed(body.decode(headers.get_content_charset("utf-8"), "replace"))
+    page.close()
+    if not page.has_content:
+        raise Broken(f"{url} answers 200, but the page is empty")
+    files = {urljoin(url, name) for name in page.found}
     files = sorted(f for f in files if urlsplit(f)[:2] == urlsplit(base)[:2])
     for file in files:
         status = get(opener, file)[0]
         if status != 200:
             raise Broken(f"{url} names {file}, which answers {status}")
+    if not files:
+        return f"{url} answers 200\nNOTE: the page names no script, style or picture of its own, so none was looked at"
     return f"{url} answers 200, and so do the {len(files)} files it names"
 
 

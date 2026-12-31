@@ -18,6 +18,9 @@ family() {
   echo "$1"
   for child in $(pgrep -P "$1"); do family "$child"; done
 }
+ask() {
+  python3 "$(dirname "$0")/ask_page.py" ${ports[@]+"${ports[@]}"}
+}
 said="It has no page after two minutes."
 for ((i = 0; i < 120; i++)); do
   sleep 1
@@ -26,10 +29,12 @@ for ((i = 0; i < 120; i++)); do
   ports=()
   while read -r port; do ports+=("$port"); done < <(lsof -nP -a -p "$(family "$pid" | paste -sd, -)" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n.*://p' | sort -u)
   code=0
-  answer="$(python3 "$(dirname "$0")/ask_page.py" ${ports[@]+"${ports[@]}"})" || code=$?
+  answer="$(ask)" || code=$?
   [ "$code" -ne 1 ] || { said="$answer" && break; }
   if [ "$code" -eq 0 ]; then
-    sleep 5 # Long enough for the app to end again.
+    sleep 5 # Long enough for the app or its server to end again.
+    again="$(ask)" || code=$?
+    [ "$code" -eq 0 ] || { said="It had a page, but not 5 seconds later. $again" && break; }
     kill "$pid" || { said="It ended." && break; }
     echo "$(basename "$1") on macOS $(sw_vers -productVersion): it runs. $answer"
     exit 0

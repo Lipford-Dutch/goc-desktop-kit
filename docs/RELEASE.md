@@ -207,9 +207,17 @@ older one a repeated run could leave the release a draft
   version that the file itself declares is read.
 - **Every package is installed and started** as a person does, and its server is
   asked for the first page. What `/` leads to, on the same address, must answer
-  200, and so must every script, style and picture that the page names. An answer
-  of 500, or a page that is not there, ends the check at once, with the end of
-  the app's own log files.
+  200 with something in its body, and every script, style and picture that the page
+  names must answer 200 too. If it names none, the log says so in a line that
+  begins with NOTE. Five seconds later all of it is asked again, for a server that
+  ends after its first answers.
+- **What ends that check at once,** with the end of the app's own log files: an
+  answer of 500, an empty page, a file that is not there, and a page that is not
+  there after `/` led to it. If `/` itself answers 404, that takes the full two
+  minutes: it can be the port of something else in the app.
+- **An empty page** is one with nothing in its `<body>`, whatever its `<head>` has.
+  An app that draws all of it from a script needs one element there, like
+  `<div id="root"></div>`.
 - **The window** must have a page of some kind on Linux and Windows. On macOS the
   window is not checked, only that the app goes on running.
 - **On Ubuntu** all that happens in a container with nothing but the package and

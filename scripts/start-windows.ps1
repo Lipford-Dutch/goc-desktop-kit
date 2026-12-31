@@ -24,17 +24,19 @@ for ($i = 0; $i -lt 120 -and -not $app.HasExited; $i++) {
   if (-not $page) { continue }
   $ports = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
     Where-Object { $_.OwningProcess -in $family } | ForEach-Object LocalPort | Sort-Object -Unique)
-  $answer = python "$PSScriptRoot/ask_page.py" @ports
+  $answer = (python "$PSScriptRoot/ask_page.py" @ports) -join "`n"
   if ($LASTEXITCODE -eq 1) { $said = $answer; break }
   if ($LASTEXITCODE -ne 0) { continue }
-  Start-Sleep 5 # Long enough for the app to end again.
+  Start-Sleep 5 # Long enough for the app or its server to end again.
+  $again = (python "$PSScriptRoot/ask_page.py" @ports) -join "`n"
+  if ($LASTEXITCODE -ne 0) { $said = "It had a page, but not 5 seconds later. $again"; break }
   if ($app.HasExited) { $said = "It ended."; break }
   Stop-Process -Id $app.Id
   "$($setup.Name) on $((Get-CimInstance Win32_OperatingSystem).Caption): it runs. $answer"
   exit 0
 }
 Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Recurse -Filter *.log -ErrorAction SilentlyContinue |
-  Where-Object { $_.LastWriteTime -gt $app.StartTime -and $_.Length } |
+  Where-Object { $_.LastWriteTime -gt $app.StartTime -and $_.Length -and $_.FullName -notlike "*\EBWebView\*" } | # The web view's are not text.
   ForEach-Object { "== $($_.FullName)"; Get-Content $_.FullName -Tail 200 -ErrorAction SilentlyContinue }
 "::error::$($setup.Name): it does not run. $said"
 exit 1

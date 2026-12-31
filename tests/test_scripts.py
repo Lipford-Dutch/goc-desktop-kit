@@ -168,6 +168,27 @@ class AskPage(unittest.TestCase):
             code, said = self.ask(self.FILES | first)
             self.assertEqual(code, 0, said)
             self.assertIn("the 3 files it names", said)
+            self.assertNotIn("NOTE", said)
+
+    def test_a_page_that_names_no_file(self):
+        for page in (b"<title>App</title><p>Hello", b"Hello", b"<body><div id=root></div></body>"):
+            code, said = self.ask({"/": (200, "text/html", page)})
+            self.assertEqual(code, 0, said)
+            self.assertIn("\nNOTE: ", said)
+
+    def test_an_empty_page(self):
+        for page in (b"", b" \n", b"<!DOCTYPE html><html><head><title>App</title><link rel=stylesheet href=/app.css>"
+                     b"<style>p {}</style><script src=/app.js></script></head>\n<body>\n</body></html>"):
+            code, said = self.ask(self.FILES | {"/": (200, "text/html", page)})
+            self.assertEqual(code, 1, said)
+            self.assertIn("the page is empty", said)
+
+    def test_every_kind_of_file(self):
+        for tag in ("<script src=/x></script>", "<img src=/x>", "<link rel=stylesheet href=/x>", "<link rel=icon href=/x>",
+                    "<link rel=modulepreload href=/x>", "<link rel=preload href=/x>", "<link rel=manifest href=/x>"):
+            code, said = self.ask({"/": (200, "text/html", f"{tag}<p>Hello".encode())})
+            self.assertEqual(code, 1, tag)
+            self.assertIn("/x, which answers 404", said)
 
     def test_a_page_that_is_broken(self):
         for answers, why in (
@@ -185,6 +206,111 @@ class AskPage(unittest.TestCase):
     def test_no_page_yet(self):
         for answer in ((403, "text/html", b""), (503, "text/html", b""), (200, "application/json", b"{}")):
             self.assertEqual(self.ask({"/": answer}), (2, ""))
+
+
+class StartScripts(unittest.TestCase):
+    """What the start scripts make of an app's answers. The system's own programs
+    are stand-ins that say the app and its window are there. The server is real."""
+
+    LINUX = {
+        "sudo": 'shift 4; exec "$@"',  # nsenter -t <process> -n
+        "docker": """case "$*" in
+  run*) echo box ;;
+  *State.Running*) echo true ;;
+  *State.Pid*) echo 1 ;;
+  *"test -e /tmp/ended") exit 1 ;;
+  *"cat /proc/net/tcp") printf '0: 0100007F:%04X 0:0 0A 0\\n' "$PORT" ;;
+esac""",
+    }
+    MACOS = {
+        "hdiutil": "", "ditto": "", "open": "", "sw_vers": "echo 15.0",
+        "pgrep": '[ "$1" != -f ] || echo "$APP"',
+        "lsof": 'echo "n127.0.0.1:$PORT"',
+    }
+    WINDOWS = """
+function Get-Item { [pscustomobject]@{ FullName = "x"; Name = "App-setup.exe" } }
+function Start-Process { [pscustomobject]@{ ExitCode = 0; HasExited = $false; Id = 1; StartTime = Get-Date } }
+function Get-ItemProperty { [pscustomobject]@{ DisplayName = $env:PRODUCT; InstallLocation = "x" } }
+function Get-ChildItem { [pscustomobject]@{ FullName = "x"; Name = "app.exe" } }
+function Get-CimInstance {
+  [pscustomobject]@{ ProcessId = 1; ParentProcessId = 0; Name = "app.exe"; Caption = "Windows" }
+  if ($args[0] -eq "Win32_Process") { [pscustomobject]@{ ProcessId = 2; ParentProcessId = 1; Name = "msedgewebview2.exe" } }
+}
+function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = 1; LocalPort = $env:PORT } }
+function Stop-Process {}
+function Start-Sleep {}
+function python { & $env:PYTHON @args }
+& $env:SCRIPT x
+exit $LASTEXITCODE
+"""
+
+    def start(self, system, *answers):
+        """Its exit code and what it says about a server with these answers to
+        `/`, one after the other. After the last one it hangs up."""
+        left = list(answers)
+
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if not left:
+                    return
+                status, body = left.pop(0)
+                self.send_response(status)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+            env = os.environ | {"PORT": str(server.server_port), "APP": str(app.pid), "HOME": tmp, "PRODUCT": "App"}
+            if system == "windows":
+                (Path(tmp) / "test.ps1").write_text(self.WINDOWS)
+                command = ["pwsh", "-NoProfile", "-File", f"{tmp}/test.ps1"]
+                env |= {"PYTHON": sys.executable, "SCRIPT": str(SCRIPTS / "start-windows.ps1")}
+            else:
+                stands_in = {"linux": self.LINUX, "macos": self.MACOS}[system] | {"sleep": ""}
+                for name, script in stands_in.items():
+                    (Path(tmp) / name).write_text(f"#!/bin/bash\n{script}\n")
+                    (Path(tmp) / name).chmod(0o755)
+                command = ["bash", SCRIPTS / f"start-{system}.sh", f"{tmp}/App.file", "24.04"]
+                env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
+            try:
+                done = subprocess.run(command, env=env, capture_output=True, text=True, check=False, timeout=100)
+            finally:
+                app.kill()
+                app.wait()
+                server.shutdown()
+        return done.returncode, done.stdout + done.stderr
+
+    def check(self, system):
+        good, bad = (200, b"<p>Hello"), (500, b"")
+        for answers, code, says in (
+            ((good, good), 0, "it runs. http"),
+            ((bad,), 1, "it does not run. The app's page is broken: http"),
+            ((good,), 1, "it does not run. It had a page, but not 5 seconds later."),
+            ((good, bad), 1, "5 seconds later. The app's page is broken: http"),
+        ):
+            with self.subTest(system=system, answers=answers):
+                ended, said = self.start(system, *answers)
+                self.assertIn(says, said)
+                self.assertEqual(ended, code, said)
+                self.assertEqual("it runs" in said, code == 0, said)
+
+    @unittest.skipUnless(sys.platform == "linux", "needs a newer bash than macOS has")
+    def test_linux(self):
+        self.check("linux")
+
+    @unittest.skipIf(sys.platform == "win32", "needs bash")
+    def test_macos(self):
+        self.check("macos")
+
+    @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
+    def test_windows(self):
+        self.check("windows")
 
 
 class Entitlements(unittest.TestCase):
