@@ -29,6 +29,14 @@ on:
         description: 'A file in the app with the entitlements its Mac programs are signed with. Empty for none'
         default: ''
         type: string
+      own_shell:
+        description: 'The desktop app does not use the goc-desktop crate, so its program cannot be asked its version'
+        default: false
+        type: boolean
+      server_version:
+        description: 'What server-version.sh prints: "label", "app" or "app-commit". docs/RELEASE.md has what each is'
+        default: label
+        type: string
       release_tag:
         description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
         default: ''
@@ -82,6 +90,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       label: ${{ steps.meta.outputs.label }}
       version: ${{ steps.version.outputs.version }}
+      server: ${{ steps.version.outputs.server }}
       signed: ${{ steps.meta.outputs.signed }}
       # Handed on from here, before any of the app's code has run.
       entitlements: ${{ steps.entitlements.outputs.plist }}
@@ -114,8 +123,12 @@ jobs:
         env:
           DESKTOP_DIR: ${{ inputs.desktop_dir }}
           PRODUCT: ${{ inputs.product }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          LABEL: ${{ steps.meta.outputs.label }}
           TAG: ${{ steps.meta.outputs.tag }}
-        run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$TAG" >> "$GITHUB_OUTPUT"
+          OWN_SHELL: ${{ inputs.own_shell }}
+          SERVER_VERSION: ${{ inputs.server_version }}
+        run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$LABEL" "$TAG" >> "$GITHUB_OUTPUT"
       - name: Read the entitlements
         id: entitlements
         if: inputs.entitlements != ''
@@ -472,11 +485,13 @@ jobs:
         with:
           name: desktop-${{ matrix.platform }}
           path: dist-desktop
-      - name: Install what the .deb asks for
+      # What an AppImage leaves to the computer:
+      # https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+      - name: Install what every Linux desktop has
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
-          sudo apt-get satisfy -y "$(dpkg-deb -f dist-desktop/*.deb Depends)"
+          xargs sudo apt-get install -y < scripts/desktop-libraries.txt
       - name: Check the installers
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -485,8 +500,8 @@ jobs:
           ENTITLEMENTS: ${{ needs.meta.outputs.entitlements }}
           BOOT_CHECK: app/${{ inputs.desktop_dir }}/boot-check.sh
           SERVER_VERSION: app/${{ inputs.desktop_dir }}/server-version.sh
-          LABEL: ${{ needs.meta.outputs.label }}
-          LOCK: app/${{ inputs.desktop_dir }}/src-tauri/Cargo.lock
+          SERVER_IS: ${{ needs.meta.outputs.server }}
+          OWN_SHELL: ${{ inputs.own_shell }}
         run: bash scripts/check-installers.sh dist-desktop described
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''

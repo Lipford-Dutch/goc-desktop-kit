@@ -1119,7 +1119,7 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
 
 pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> {
     // For the release workflow, which asks the program in each installer.
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
         println!("{}", context.package_info().version);
         return Ok(());
     }

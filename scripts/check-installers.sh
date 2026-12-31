@@ -4,13 +4,12 @@
 # Usage: check-installers.sh <folder of installers> <out> [describe]
 # With `describe` it only writes what is in them: a release from before a rule
 # may break it. Otherwise these must be set:
-# VERSION: what they must be (empty: not checked). SIGNED: true if they must
-# have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
+# VERSION: what they must be. SIGNED: true if they must have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
 # that starts its server from a folder of installed files. SERVER_VERSION: the
-# app's script that prints the version of the server in such a folder. LABEL:
-# what that must be. LOCK: the desktop app's Cargo.lock. On Linux, what the .deb
-# depends on must be installed: its program is started. ENTITLEMENTS: what its
-# Mac programs must have, as entitlements.py read it.
+# app's script that prints the version of the server in such a folder. SERVER_IS:
+# what that must be. OWN_SHELL: true if the app does not use the kit's crate, so
+# its program cannot be asked. ENTITLEMENTS: what its Mac programs must
+# have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
 dist="$1" out="$2" checking=true
@@ -46,25 +45,31 @@ check_version() {
   echo "$2: $1"
   [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "- $2: **$1**" >> "$GITHUB_STEP_SUMMARY"
 }
-# <program> <name of the installer>: what the desktop app itself says it is. An
-# app with a shell of its own is not asked: it would open a window.
+# What a program says when it is asked its version.
+ask() {
+  python3 "$(dirname "$0")/ask.py" "$@" | tr -d '\r'
+}
+# <program> <name of the installer>: what the desktop app itself says it is.
 ask_program() {
   "$checking" || return 0
-  if grep -qx 'name = "goc-desktop"' "$LOCK"; then
-    local said
-    # macOS has no `timeout`. Windows hands on the output only if it is named.
-    said="$(python3 -c 'import subprocess, sys
-sys.exit(subprocess.run(sys.argv[1:], stdout=sys.stdout, timeout=60).returncode)' "$1" --version | tr -d '\r')" ||
-      fail "the program in $2 does not say its version"
-    check_version "$said" "the program in $2"
+  local said
+  if [ "$OWN_SHELL" = true ]; then
+    # Its program would open a window.
+    echo "the program in $2: not asked, because the app has a shell of its own (own_shell)"
+    return 0
   fi
+  said="$(ask "$1" --version)" || fail "the program in $2 does not say its version"
+  check_version "$said" "the program in $2"
 }
 
 # <installed app> <folder of the app's own files, as Tauri names it to the app>
 # <name of the installer>
 check_programs() {
   "$checking" || return 0
-  check_version "$(bash "$SERVER_VERSION" "$2" | tr -d '\r')" "the server in $3" "$LABEL"
+  local said
+  said="$(ask bash "$SERVER_VERSION" "$2")" || fail "the server in $3 does not say its version"
+  # A tag has a "v", which a server may leave out.
+  check_version "${said#v}" "the server in $3" "${SERVER_IS#v}"
   python3 "$(dirname "$0")/check_links.py" "$1" "$2/resources"
   echo "Starting the server from $2"
   if [ "$(uname -s)" = Darwin ]; then
@@ -77,6 +82,19 @@ check_programs() {
   fi
 }
 
+# Before what the .deb depends on is there: an AppImage brings that itself, and
+# would otherwise not be missed.
+for image in "$dist"/*.AppImage; do
+  cp "$image" "$work/image"
+  chmod +x "$work/image"
+  (cd "$work" && ./image --appimage-extract > /dev/null)
+  root="$work/squashfs-root" name="$(basename "$image")"
+  list_files "$root" > "$out/appimage.txt"
+  # The way it starts, which leads its program to its libraries.
+  ask_program "$root/AppRun" "$name"
+  check_programs "$root" "$root/usr/lib/${PRODUCT:-}" "$name"
+done
+
 for deb in "$dist"/*.deb; do
   root="$work/deb"
   dpkg-deb -x "$deb" "$root"
@@ -87,23 +105,16 @@ for deb in "$dist"/*.deb; do
     # The kit's app has one program.
     programs=("$root"/usr/bin/*)
     [ "${#programs[@]}" -eq 1 ] || fail "$name does not have one program"
+    if [ "$OWN_SHELL" != true ]; then
+      echo "Installing what $name depends on, and nothing else"
+      sudo apt-get update > /dev/null
+      sudo apt-get satisfy -y "$(dpkg-deb -f "$deb" Depends)" > /dev/null
+    fi
     ask_program "${programs[0]}" "$name"
-  fi
-  check_programs "$root" "$root/usr/lib/${PRODUCT:-}" "$name"
-done
-
-for image in "$dist"/*.AppImage; do
-  cp "$image" "$work/image"
-  chmod +x "$work/image"
-  (cd "$work" && ./image --appimage-extract > /dev/null)
-  list_files "$work/squashfs-root" > "$out/appimage.txt"
-  name="$(basename "$image")" root="$work/squashfs-root"
-  if "$checking"; then
-    # An AppImage has no version of its own. Its program is the one in the .deb,
-    # which was made by the same build and does.
-    program="$root/usr/bin/$(basename "${programs[0]}")"
-    python3 "$(dirname "$0")/same_build.py" "${programs[0]}" "$program"
-    ask_program "$program" "$name"
+    # An AppImage has no version of its own, so its program is the one in here.
+    for image in "$dist"/*.AppImage; do
+      python3 "$(dirname "$0")/same_build.py" "${programs[0]}" "$work/squashfs-root/usr/bin/$(basename "${programs[0]}")"
+    done
   fi
   check_programs "$root" "$root/usr/lib/${PRODUCT:-}" "$name"
 done

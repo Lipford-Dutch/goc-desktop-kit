@@ -26,7 +26,7 @@ def section(program, name):
 
 
 def main(deb, image):
-    for name in (".text", ".rodata"):
+    for name in (".text", ".rodata", ".data.rel.ro", ".data"):
         if section(deb, name) != section(image, name):
             sys.exit(f"::error::the program in the AppImage is not the one in the .deb: {name} differs")
     print("The programs in the .deb and the AppImage are of the same build")

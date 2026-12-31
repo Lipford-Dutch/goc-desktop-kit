@@ -69,13 +69,44 @@ that it answers, stops it and starts it again. An app with background jobs stops
 the server in the middle of one and checks that the next start finishes it.
 `example/boot-check.sh` does. It must not write to the folder it is given.
 
-And `desktop/server-version.sh`, which gets the same folder and prints the
-version of the server in it: the label that the stage action was given.
-`example/server-version.sh` does.
-**Add it in the same pull request that pins a kit with this rule**
+And `desktop/server-version.sh`, which gets the same folder, asks the server in it
+for its version and prints that and nothing else: one line, without the app's
+name. `example/server-version.sh` does. It must ask the server, for the version
+that the app itself shows. A file that only the stage action wrote proves nothing.
+It gets no setting of the run, and must end without an error within a minute.
+The caller says which line that is, and the kit compares it whole:
+
+| `server_version` | For an app whose server | Dry run | Tag v0.4.0 |
+|---|---|---|---|
+| `label` (default) | is stamped with the label the stage action gets | `dev-1a2b3c4` | `v0.4.0` |
+| `app` | has its version in its own code | `0.4.0` | `0.4.0` |
+| `app-commit` | also knows its commit | `0.4.0 1a2b3c4` | `0.4.0 1a2b3c4` |
+
+`0.4.0` is the version in `tauri.conf.json`, which must be the tag's. The commit
+is its first seven characters. A "v" in front may be left out.
+
+- With `app` and `app-commit` a dry run proves what a tag will need: the line is
+  the same.
+- **`app` does not tell two commits of one version apart, and nothing else in the
+  finished files does yet.** What speaks for the right commit then is only how
+  they are made: from a checkout of that commit, with no older output there.
+  Prefer `app-commit` once the server knows its commit.
+- With `label` the server must hand the label on unread. One that treats a tag in
+  a way of its own can be refused for the first time with the tag, after signing
+  and before anything is published.
+
+For example Rapport, whose server says `rapport 0.5.4 (commit 1a2b3c4)`, prints
+`0.5.4 1a2b3c4`; and Penciled, whose server says `penciled v0.3.4`, prints
+`v0.3.4`, and in a dry run `dev-1a2b3c4`.
+
+And `own_shell: true` in the caller, if the desktop app does not use the
+`goc-desktop` crate. Its program is then not asked for its version. The first job
+fails if `Cargo.lock` says otherwise, in either case.
+
+**Add all this in the same pull request that pins a kit with this rule**
 ([#38](https://github.com/Lipford-Dutch/goc-desktop-kit/pull/38) or later), not
-before and not after: with an older kit nothing runs it, and with this one the
-release stops in its first job without it.
+before and not after: with an older kit nothing runs the script and the inputs are
+refused, and with this one the release stops in its first job without them.
 
 **No cache may bring back an output folder:** not `target`, not the bundle folder
 in it, not the app's `resources`. An installer of the last release would be there
@@ -142,6 +173,8 @@ older one a repeated run could leave the release a draft
   bundled server's. A program made with the kit's shell crate is asked with
   `--version`, so the crate and the workflow must be from the same kit. An
   AppImage has no version of its own; its program must be the one in the `.deb`.
+  Each is started with the libraries it has on a person's computer: the AppImage
+  with those it brings, the `.deb` with what it depends on and nothing else.
   The summary of each check job lists what was found.
 - **The checks** open each installer, fail if a program in it links to a library
   that is neither in it nor part of the system, and run the app's boot check
