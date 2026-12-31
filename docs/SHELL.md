@@ -228,14 +228,14 @@ what it leaves behind through its process group.
   `local-server.lock` in the data folder, that is locked for as long as the
   server or anything it started has it open. While it is, no other is started. A
   server a crash left is stopped at the next start if it is shown to be the same
-  process, by when it started. That is noted when the server is started: on
-  Windows before it runs, on macOS and Linux at once after. If only something the
-  server started is left, nothing is touched, and the window says that the server
-  still runs, on which port, and which program to quit. If the app died before it
-  could note it, within 1 to 3 milliseconds on macOS and Linux, the window can
-  only say that it still runs and that restarting the computer ends it. On
-  Windows such a server has never run and the next start works, but it stays,
-  held, until the computer is restarted, and an update may find its file in use.
+  process, by when it started. That is noted before the server runs. If only
+  something the server started is left, nothing is touched, and the window says
+  that the server still runs, on which port, and which program to quit. If the app
+  dies before it could note it, the server never runs. On macOS and Linux it is
+  gone then. On Windows it stays, held and without the lock, until the computer is
+  restarted: the next start works, but an update may find its file in use. If the
+  note cannot be written, as on a full disk, the server runs all the same, nobody
+  is told, and after a crash the next start says that it still runs.
   If the command is a script that becomes another program, `Launch::program` says
   what a person will find in the list of processes. On a file system without file
   locks, as some network folders are, the local workspace does not start and the
