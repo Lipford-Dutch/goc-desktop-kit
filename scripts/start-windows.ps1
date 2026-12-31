@@ -1,6 +1,7 @@
 # Installs a finished installer as a person does, starts the app, and waits
 # until its window and its server have a page.
-# Usage: start-windows.ps1 <setup.exe>, with $env:PRODUCT the app's name
+# Then it is killed while it opens, see kill_opening.py: $env:SERVER_ENDS is what
+# the app promises. Usage: start-windows.ps1 <setup.exe>, with $env:PRODUCT the app's name
 $ErrorActionPreference = "Stop"
 $setup = Get-Item $args[0]
 $run = Start-Process -FilePath $setup.FullName -ArgumentList "/S" -Wait -PassThru
@@ -9,6 +10,11 @@ $place = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Unins
   Where-Object DisplayName -eq $env:PRODUCT | Select-Object -First 1 -ExpandProperty InstallLocation
 $program = Get-ChildItem -Path $place.Trim('"') -Filter *.exe | Where-Object Name -ne "uninstall.exe"
 $app = Start-Process -FilePath $program.FullName -PassThru
+function Show-Logs {
+  Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Recurse -Filter *.log -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -gt $app.StartTime -and $_.Length -and $_.FullName -notlike "*\EBWebView\*" } | # The web view's are not text.
+    ForEach-Object { "== $($_.FullName)"; Get-Content $_.FullName -Tail 200 -ErrorAction SilentlyContinue }
+}
 $said = "It ended, or has no page after two minutes."
 
 for ($i = 0; $i -lt 120 -and -not $app.HasExited; $i++) {
@@ -33,10 +39,12 @@ for ($i = 0; $i -lt 120 -and -not $app.HasExited; $i++) {
   if ($app.HasExited) { $said = "It ended."; break }
   Stop-Process -Id $app.Id
   "$($setup.Name) on $((Get-CimInstance Win32_OperatingSystem).Caption): it runs. $answer"
-  exit 0
+  # Not $place: that can have a short name in it, like RUNNER~1, and no process says so.
+  python "$PSScriptRoot/kill_opening.py" $program.FullName $program.DirectoryName $env:SERVER_ENDS
+  $code = $LASTEXITCODE
+  if ($code -ne 0) { Show-Logs }
+  exit $code
 }
-Get-ChildItem $env:APPDATA, $env:LOCALAPPDATA -Recurse -Filter *.log -ErrorAction SilentlyContinue |
-  Where-Object { $_.LastWriteTime -gt $app.StartTime -and $_.Length -and $_.FullName -notlike "*\EBWebView\*" } | # The web view's are not text.
-  ForEach-Object { "== $($_.FullName)"; Get-Content $_.FullName -Tail 200 -ErrorAction SilentlyContinue }
+Show-Logs
 "::error::$($setup.Name): it does not run. $said"
 exit 1

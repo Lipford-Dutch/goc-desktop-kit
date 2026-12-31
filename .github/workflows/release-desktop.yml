@@ -37,6 +37,10 @@ on:
         description: 'What server-version.sh prints: "label", "app" or "app-commit". docs/RELEASE.md has what each is'
         default: label
         type: string
+      server_ends:
+        description: 'If the app is killed, its server ends "with-app" (StopMethod::CloseInput), or the "next-start" of the app ends it'
+        default: with-app
+        type: string
       release_tag:
         description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
         default: ''
@@ -142,6 +146,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
           OWN_SHELL: ${{ inputs.own_shell }}
           SERVER_VERSION: ${{ inputs.server_version }}
+          SERVER_ENDS: ${{ inputs.server_ends }}
         run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$LABEL" "$TAG" >> "$GITHUB_OUTPUT"
       - name: Read the entitlements
         id: entitlements
@@ -488,6 +493,8 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      SERVER_ENDS: ${{ inputs.server_ends }}
     steps:
       - name: Check out the kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -535,16 +542,17 @@ jobs:
       - name: Start each package in the oldest and the newest Ubuntu
         if: matrix.platform == 'linux'
         env:
+          PRODUCT: ${{ inputs.product }}
           OLDEST: ${{ needs.meta.outputs.ubuntu }}
           NEWEST: ${{ needs.meta.outputs.newest-ubuntu }}
         # -ac: a program in a container may use the screen.
         run: |
           start() { xvfb-run -a -s '-ac -screen 0 1280x800x24' bash scripts/start-linux.sh "$@"; }
-          for system in "$OLDEST" "$NEWEST"; do
-            start dist-desktop/*.deb "$system"
-            start dist-desktop/*.AppImage "$system"
-          done
+          start dist-desktop/*.deb "$OLDEST" killed
           start dist-desktop/*.deb "$OLDEST" bare
+          start dist-desktop/*.AppImage "$OLDEST"
+          start dist-desktop/*.deb "$NEWEST"
+          start dist-desktop/*.AppImage "$NEWEST"
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''
         env:

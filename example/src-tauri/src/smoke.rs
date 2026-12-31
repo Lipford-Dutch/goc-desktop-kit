@@ -1240,7 +1240,7 @@ fn slow_page_over_question(d: &Driver) -> Result<(), String> {
         answer(d, true);
         said(d, "and gets its answer", "true")?;
     }
-    // One that comes only after 20 seconds.
+    // One that comes only after 20 seconds, a little at a time.
     d.js("window.open('/very-slow'); 0");
     thread::sleep(Duration::from_secs(5));
     ask(d, "confirm('Still here?')");

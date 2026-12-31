@@ -40,8 +40,9 @@ impl LocalServer for ExampleServer {
 
     fn stop_method(&self) -> StopMethod {
         let timeout = Duration::from_secs(5);
-        // An app has one way. The example's second test run tries another.
-        if std::env::args().any(|a| a == "--smoke-refused") {
+        // An app has one way. Two of the example's tests try another.
+        let input = std::env::var_os("GOC_EXAMPLE_CLOSE_INPUT").is_some();
+        if input || std::env::args().any(|a| a == "--smoke-refused") {
             return StopMethod::CloseInput(timeout);
         }
         StopMethod::Request {

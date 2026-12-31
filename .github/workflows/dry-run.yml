@@ -45,3 +45,5 @@ jobs:
       desktop_dir: example
       # It needs none; Rails and Elixir apps do, and this proves the way there.
       entitlements: example/entitlements.plist
+      # Its server is asked to stop by a request. CI tries the other promise.
+      server_ends: next-start

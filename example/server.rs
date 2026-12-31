@@ -205,9 +205,18 @@ fn main() {
                 std::thread::sleep(std::time::Duration::from_secs(5));
                 reply(&mut stream, "200 OK", PAGE);
             }
+            // Sends something every second, so nobody can say it hangs.
             "/very-slow" => {
-                std::thread::sleep(std::time::Duration::from_secs(20));
-                reply(&mut stream, "200 OK", PAGE);
+                let _ = write!(stream, "HTTP/1.1 200 OK\r\n");
+                for n in 1..=20 {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let _ = write!(stream, "X-Still-Here: {n}\r\n");
+                }
+                let _ = write!(
+                    stream,
+                    "Content-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{PAGE}",
+                    PAGE.len()
+                );
             }
             _ => reply(&mut stream, "200 OK", PAGE),
         });

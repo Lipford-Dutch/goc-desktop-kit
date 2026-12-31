@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Puts the app of a finished disk image on this Mac, opens it as a person does,
 # and waits until its server has a page. It does not look at the window.
-# Usage: start-macos.sh <file.dmg>
+# Then it is killed while it opens, see kill_opening.py: SERVER_ENDS is what the
+# app promises. Usage: start-macos.sh <file.dmg>
 set -euo pipefail
 mount="$(mktemp -d)" home="$(mktemp -d)"
 hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$1" > /dev/null
@@ -21,6 +22,10 @@ family() {
 ask() {
   python3 "$(dirname "$0")/ask_page.py" ${ports[@]+"${ports[@]}"}
 }
+logs() {
+  find "$HOME/Library/Logs" "$HOME/Library/Application Support" -name '*.log' -size +0 -newer "$mount" 2> /dev/null |
+    while read -r log; do echo "== $log"; tail -n 200 "$log"; done || true
+}
 said="It has no page after two minutes."
 for ((i = 0; i < 120; i++)); do
   sleep 1
@@ -37,10 +42,11 @@ for ((i = 0; i < 120; i++)); do
     [ "$code" -eq 0 ] || { said="It had a page, but not 5 seconds later. $again" && break; }
     kill "$pid" || { said="It ended." && break; }
     echo "$(basename "$1") on macOS $(sw_vers -productVersion): it runs. $answer"
+    program="$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")"
+    python3 "$(dirname "$0")/kill_opening.py" "$program" "$app/Contents/Resources" "$SERVER_ENDS" || { logs; exit 1; }
     exit 0
   fi
 done
-find "$HOME/Library/Logs" "$HOME/Library/Application Support" -name '*.log' -size +0 -newer "$mount" 2> /dev/null |
-  while read -r log; do echo "== $log"; tail -n 200 "$log"; done || true
+logs
 echo "::error::$(basename "$1") on macOS $(sw_vers -productVersion): it does not run. $said"
 exit 1

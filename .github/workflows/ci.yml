@@ -88,6 +88,24 @@ jobs:
           else
             bash example/smoke.sh "$app"
           fi
+      - name: Kill the example while it opens
+        run: |
+          app="$PWD/example/src-tauri/target/release/goc-example-desktop"
+          resources="$PWD/example/src-tauri/target/release/resources"
+          if [ "$RUNNER_OS" = Windows ]; then
+            app="$(cygpath -w "$app.exe")" resources="$(cygpath -w "$resources")"
+          fi
+          try() {
+            if [ "$RUNNER_OS" = Linux ]; then
+              dbus-run-session -- xvfb-run -a python3 scripts/kill_opening.py "$app" "$resources" "$1"
+            else
+              python3 scripts/kill_opening.py "$app" "$resources" "$1"
+            fi
+          }
+          GOC_EXAMPLE_CLOSE_INPUT=1 try with-app
+          try next-start
+          # The example's usual server outlives the app, and that is noticed.
+          ! try with-app || exit 1
       - name: Keep the pictures
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
