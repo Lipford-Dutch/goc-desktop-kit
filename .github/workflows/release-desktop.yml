@@ -41,6 +41,10 @@ on:
         description: 'If the app is killed, its server ends "with-app" (StopMethod::CloseInput), or the "next-start" of the app ends it'
         default: with-app
         type: string
+      release_notes:
+        description: 'The text of the release, from the app''s changelog. Needed unless wait_for_release is set'
+        default: ''
+        type: string
       release_tag:
         description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
         default: ''
@@ -147,6 +151,8 @@ jobs:
           OWN_SHELL: ${{ inputs.own_shell }}
           SERVER_VERSION: ${{ inputs.server_version }}
           SERVER_ENDS: ${{ inputs.server_ends }}
+          WAIT: ${{ inputs.wait_for_release }}
+          NOTES: ${{ inputs.release_notes }}
         run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$LABEL" "$TAG" >> "$GITHUB_OUTPUT"
       - name: Read the entitlements
         id: entitlements
@@ -171,14 +177,14 @@ jobs:
             }
           done
 
-  # What a dry run would otherwise not get to: the questions that resolving a tag
-  # and publishing ask GitHub, about the app's newest release. It may only read.
+  # What a dry run would otherwise not get to: resolving a tag and publishing,
+  # played on the app's newest release. It may only read.
   rehearse:
     name: Rehearse publishing
     needs: meta
     if: needs.meta.outputs.tag == ''
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     permissions:
       contents: read
       actions: read
@@ -192,6 +198,8 @@ jobs:
       - name: Ask what publishing asks, and change nothing
         env:
           GH_TOKEN: ${{ github.token }}
+          PREFIX: ${{ inputs.artifact_prefix }}
+          NOTES: ${{ inputs.release_notes }}
           WAIT: ${{ inputs.wait_for_release }}
           RELEASE_WORKFLOW: ${{ inputs.release_workflow }}
         run: python3 scripts/rehearse.py
@@ -569,7 +577,7 @@ jobs:
           if-no-files-found: ignore
 
   # ---------------------------------------------------------------------------
-  # Publishing: all of it or none
+  # Publishing: a draft until all of it is there and read back
   # ---------------------------------------------------------------------------
 
   publish:
@@ -606,6 +614,7 @@ jobs:
           SHA: ${{ needs.meta.outputs.sha }}
           PRODUCT: ${{ inputs.product }}
           PREFIX: ${{ inputs.artifact_prefix }}
+          NOTES: ${{ inputs.release_notes }}
           WAIT: ${{ inputs.wait_for_release }}
           RELEASE_WORKFLOW: ${{ inputs.release_workflow }}
         run: python3 scripts/publish.py dist-desktop

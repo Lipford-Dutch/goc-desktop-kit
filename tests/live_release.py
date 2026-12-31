@@ -67,11 +67,16 @@ class Resolve(unittest.TestCase):
 
 class Publish(unittest.TestCase):
     def test_files_are_added_to_a_release_that_is_there(self):
-        # One upload of its own five files: nothing deleted, created or edited.
-        [upload] = rehearse.changes(REPO, TAG, SHA, "Test", "release.yml")
-        self.assertEqual(upload[:5], ("release", "upload", TAG, "--repo", REPO))
-        self.assertEqual([Path(f).name for f in upload[5:]],
-                         [*publish.expected_names("Test", TAG), f"Test-{TAG}-desktop-checksums.txt"])
+        # Its own five files: nothing deleted, created or edited.
+        uploads = rehearse.changes(REPO, TAG, SHA, "Test", "release.yml")
+        self.assertEqual({call[:5] for call in uploads}, {("release", "upload", TAG, "--repo", REPO)})
+        self.assertEqual([[Path(f).name for f in call[5:]] for call in uploads],
+                         [publish.expected_names("Test", TAG), [f"Test-{TAG}-desktop-checksums.txt"]])
+
+    def test_which_release_is_latest(self):
+        self.assertRegex(publish.latest_tag(REPO), r"^v\d+\.\d+\.\d+$")
+        # One without any release, and with nobody who will make one.
+        self.assertIsNone(publish.latest_tag("octocat/Hello-World"))
 
     def test_it_sees_what_is_there_and_where_the_tag_is(self):
         with self.assertRaisesRegex(publish.Refused, "already has different files"):
@@ -81,8 +86,8 @@ class Publish(unittest.TestCase):
 
 
 class Rehearse(unittest.TestCase):
-    def rehearse(self, repo, workflow="release.yml"):
-        env = {"GITHUB_REPOSITORY": repo, "WAIT": "true", "RELEASE_WORKFLOW": workflow}
+    def rehearse(self, repo, workflow="release.yml", wait="true"):
+        env = {"GITHUB_REPOSITORY": repo, "WAIT": wait, "RELEASE_WORKFLOW": workflow, "PREFIX": "Penciled", "NOTES": "Notes"}
         said = io.StringIO()
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said):
             rehearse.main()
@@ -92,6 +97,12 @@ class Rehearse(unittest.TestCase):
         said = self.rehearse(REPO)
         self.assertRegex(said, r"Rehearsed with v\S+ at [0-9a-f]{40}\.")
         self.assertRegex(said, r"Publishing waited once: Waiting for release\.yml to publish v")
+        self.assertIn("Its own installers again: all four are skipped\nOthers under their names: refused\n", said)
+
+    def test_as_if_the_kit_made_it(self):
+        said = self.rehearse(REPO, wait="false")
+        self.assertIn("Publishing would create: --draft --verify-tag\n", said)
+        self.assertIn("Publishing would edit: --draft=false --latest=false --verify-tag\n", said)
 
     def test_a_workflow_that_is_not_there_fails(self):
         with self.assertRaises(publish.subprocess.CalledProcessError) as failed:

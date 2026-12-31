@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Attaches an app's desktop installers to its GitHub release: all or none.
+"""Attaches an app's desktop installers to its GitHub release, and publishes it.
 
-A file on a published release is never replaced. If one of the names is taken
-by the same file it is skipped, so a failed run can be run again; if it is
-taken by a different one nothing is uploaded at all.
+It never deletes or replaces a file. One that is there and the same is skipped, so
+a failed run can be run again. If one is there and differs, nothing is uploaded.
 
-A release that the kit makes is a draft until every file is on it. If the run
-breaks off before that, the next one finds the draft and publishes it. A draft
-that anyone else made gets the files and stays a draft.
+A release that the kit makes is a draft until every file is on it and was read
+back. If the run breaks off before that, the next one finds the draft and
+publishes it. A draft that anyone else made gets the files and stays a draft.
 
-Usage: publish.py <folder of installers>, with TAG, SHA, PRODUCT, PREFIX, WAIT,
-RELEASE_WORKFLOW, GITHUB_REPOSITORY and GH_TOKEN set.
+It never marks a release Latest: a person does, after opening the files.
+
+Usage: publish.py <folder of installers>, with TAG, SHA, PRODUCT, PREFIX, NOTES,
+WAIT, RELEASE_WORKFLOW, GITHUB_REPOSITORY and GH_TOKEN set. NOTES is the text of a
+release that the kit makes.
 """
 
 import hashlib
@@ -23,6 +25,10 @@ from pathlib import Path
 
 WAIT_MINUTES = 90
 POLL_SECONDS = 30
+
+# GitHub may be slow to show a change that it has taken.
+LOOKS = 6
+SECONDS_BETWEEN = 5
 
 
 # Who a workflow's token acts as.
@@ -44,6 +50,12 @@ def is_ours(release, sha):
     app has the same author, and anyone may write notes, so it takes both."""
     author = (release.get("author") or {}).get("login")
     return author == WORKFLOWS and mark(sha) in (release.get("body") or "").splitlines()
+
+
+def notes_of(release):
+    """A release's notes without that line. GitHub's page writes other line ends."""
+    lines = (release.get("body") or "").splitlines()
+    return "\n".join(line for line in lines if not line.startswith("<!-- goc-desktop-kit: draft of ")).strip()
 
 
 def gh(*args):
@@ -68,35 +80,34 @@ def digests(folder, names):
     found = sorted(p.name for p in folder.iterdir())
     if found != sorted(names):
         raise Refused(f"expected {sorted(names)}, found {found}")
+    if empty := [n for n in names if not (folder / n).stat().st_size]:
+        raise Refused(f"empty: {', '.join(empty)}")
     return {n: hashlib.sha256((folder / n).read_bytes()).hexdigest() for n in names}
 
 
-def plan(assets, wanted, published):
-    """Which of `wanted` (name to SHA-256) to upload, and which assets to
-    delete first. `assets` is what the release has."""
-    upload, delete, taken = [], [], []
-    have = {a["name"]: a for a in assets}
-    for name, digest in wanted.items():
-        asset = have.get(name)
-        if asset is None:
-            upload.append(name)
-        elif asset["state"] != "uploaded":
-            # An upload that broke off: GitHub never served it to anyone.
-            delete.append(asset["id"])
-            upload.append(name)
-        elif asset.get("digest") == f"sha256:{digest}":
-            continue
-        elif published:
-            taken.append(name)
-        else:
-            delete.append(asset["id"])
-            upload.append(name)
-    if taken:
-        raise Refused(
-            "the release is published and already has different files under these names, "
-            f"which are never replaced: {', '.join(taken)}. Release a new version instead."
-        )
-    return upload, delete
+def same(asset, digest):
+    return asset["state"] == "uploaded" and asset.get("digest") == f"sha256:{digest}"
+
+
+def missing_from(repo, release, wanted):
+    """Which of `wanted` (name to SHA-256) the release does not have. A file that
+    is there and is not the same stops everything."""
+    have = {a["name"]: a for a in release["assets"]}
+    differ = [n for n, digest in wanted.items() if n in have and not same(have[n], digest)]
+    if not differ:
+        return [n for n in wanted if n not in have]
+    todo = "Release a new version instead"
+    if release["draft"]:
+        todo = "It is a draft: re-run the failed jobs of the run that made it, or delete the draft by hand and run this again"
+    for name in differ:
+        asset = have[name]
+        print(f"{name} is there, and NOT the same\n  there: {asset['state']}, {asset.get('digest')}\n  ours:  sha256:{wanted[name]}")
+        if asset["state"] != "uploaded":
+            print("  Its upload broke off. Delete this one file by hand, then re-run the failed jobs:\n"
+                  f"    gh api --method DELETE repos/{repo}/releases/assets/{asset['id']}")
+            todo = "The log has the command for a file whose upload broke off"
+    raise Refused(f"{release['tag_name']} already has different files under these names, which are never replaced "
+                  f"or deleted: {', '.join(differ)}. {todo}")
 
 
 def find_release(repo, tag):
@@ -106,6 +117,74 @@ def find_release(repo, tag):
     if len(found) > 1:
         raise Refused(f"there are {len(found)} releases for {tag}")
     return found[0] if found else None
+
+
+def read_back(repo, tag, wanted, published=False):
+    """The release, once GitHub shows it with these files."""
+    for look in range(LOOKS):
+        if look:
+            time.sleep(SECONDS_BETWEEN)
+        release = find_release(repo, tag)
+        if release is None:
+            wrong = f"GitHub does not show the release {tag}"
+            continue
+        good = {a["name"] for a in release["assets"] if a["name"] in wanted and same(a, wanted[a["name"]])}
+        if bad := [n for n in wanted if n not in good]:
+            wrong = f"read back, these are missing or not the same: {', '.join(bad)}"
+        elif published and release["draft"]:
+            wrong = f"{tag} is still a draft after it was published"
+        else:
+            return release
+    raise Refused(wrong)
+
+
+def check_tag(repo, tag, sha):
+    """What was built is still what the tag names."""
+    if json.loads(gh("api", f"repos/{repo}/commits/refs/tags/{tag}"))["sha"] != sha:
+        raise Refused(f"the tag {tag} was moved while this ran")
+
+
+def latest_tag(repo):
+    """The tag of the release marked Latest, or None if there is none."""
+    try:
+        return json.loads(gh("api", f"repos/{repo}/releases/latest"))["tag_name"]
+    except subprocess.CalledProcessError as failed:
+        if "HTTP 404" in failed.stderr:
+            return None
+        raise
+
+
+def about_latest(repo, tag, before, now):
+    """Which release is Latest, and what a person does next."""
+    if now == tag:
+        return f"{tag} is marked Latest."
+    still = "still " if now == before else ""
+    said = f"{tag} is NOT marked Latest: that is {still}{now or 'no release'}."
+    if "-" in tag:
+        return f"{said} A prerelease never is."
+    if now and version(now) > version(tag):
+        return f"{said} {now} is newer, so leave it there."
+    return (f"{said} Next, a person downloads and opens the installers and reads the version inside; only then: "
+            f"gh release edit {tag} --latest --repo {repo}")
+
+
+def version(tag):
+    """For comparing. A tag of another kind counts as older."""
+    numbers = tag.removeprefix("v").split("-")[0].split(".")
+    return [int(n) for n in numbers] if all(n.isdecimal() for n in numbers) else []
+
+
+def state(repo, tag):
+    """After it stopped: what can people see?"""
+    try:
+        release = find_release(repo, tag)
+    except (Refused, subprocess.CalledProcessError, ValueError):
+        return f"GitHub does not say what state {tag} is in: look at it now."
+    if release is None:
+        return f"There is no release {tag}."
+    if release["draft"]:
+        return f"{tag} is a draft: only people with write access see it."
+    return f"{tag} is PUBLIC: look at it now."
 
 
 def release_run_failed(repo, workflow, sha):
@@ -129,57 +208,85 @@ def wait_for_published(repo, tag, sha, workflow):
         time.sleep(POLL_SECONDS)
 
 
+def make_draft(repo, tag, sha, product, notes):
+    if not notes:
+        raise Refused(f"there is no release {tag}, and no release_notes to make one with")
+    gh("release", "create", tag, "--repo", repo, "--draft", "--verify-tag",
+       "--notes", f"{notes}\n\n{mark(sha)}", "--title", f"{product} {tag}",
+       *(["--prerelease"] if "-" in tag else []))
+    return read_back(repo, tag, {})
+
+
+def publish_draft(repo, tag, sha, wanted, draft, given, latest):
+    """Makes the kit's own draft public, and looks if it is what it should be."""
+    if others := [a["name"] for a in draft["assets"] if a["name"] not in wanted]:
+        raise Refused(f"other files are on the draft {tag}: {', '.join(others)}")
+    notes = notes_of(draft)
+    if notes != given:
+        print(f"::warning::Somebody changed the notes of the draft {tag}. Theirs are kept.")
+    check_tag(repo, tag, sha)
+    # Without --latest=false GitHub marks it.
+    gh("release", "edit", tag, "--repo", repo, "--draft=false", "--latest=false", "--verify-tag", "--notes", notes)
+    release = read_back(repo, tag, wanted, published=True)
+    now = latest_tag(repo)
+    if latest and now != latest:
+        raise Refused(f"Latest moved from {latest} to {now}. Put it back: gh release edit {latest} --latest --repo {repo}")
+    if notes_of(release) != notes:
+        raise Refused(f"the notes of {tag} are not the ones it was given")
+    return release
+
+
 def main(folder):
+    """Returns what it did, for a person."""
     env = os.environ
     repo, tag, sha = env["GITHUB_REPOSITORY"], env["TAG"], env["SHA"]
-    names = expected_names(env["PREFIX"], tag)
-    wanted = digests(folder, names)
+    given = notes_of({"body": env["NOTES"]})
+    installers = digests(folder, expected_names(env["PREFIX"], tag))
     sums = f"{env['PREFIX']}-{tag}-desktop-checksums.txt"
-    (folder / sums).write_text("".join(f"{wanted[n]}  {n}\n" for n in names))
-    wanted[sums] = hashlib.sha256((folder / sums).read_bytes()).hexdigest()
+    (folder / sums).write_text("".join(f"{digest}  {n}\n" for n, digest in installers.items()))
+    wanted = installers | {sums: hashlib.sha256((folder / sums).read_bytes()).hexdigest()}
 
     if env["WAIT"] == "true":
         release = wait_for_published(repo, tag, sha, env["RELEASE_WORKFLOW"])
     else:
         release = find_release(repo, tag)
-
-    # What was built is still what the tag names.
-    if json.loads(gh("api", f"repos/{repo}/commits/refs/tags/{tag}"))["sha"] != sha:
-        raise Refused(f"the tag {tag} was moved while this ran")
-
+    check_tag(repo, tag, sha)
+    latest = latest_tag(repo)
     if release is None:
-        # A draft until every file is there, so nobody sees half a release.
-        gh("release", "create", tag, "--repo", repo, "--draft", "--verify-tag",
-           "--generate-notes", "--notes", mark(sha), "--title", f"{env['PRODUCT']} {tag}",
-           *(["--prerelease"] if "-" in tag else []))
-        release = find_release(repo, tag)
-        if release is None:
-            raise Refused(f"the release {tag} was created but cannot be found")
-    upload, delete = plan(release["assets"], wanted, not release["draft"])
-    for asset in delete:
-        gh("api", "--method", "DELETE", f"repos/{repo}/releases/assets/{asset}")
-    if upload:
-        # Without --clobber: a name taken since the check above is an error.
-        gh("release", "upload", tag, "--repo", repo, *(str(folder / n) for n in upload))
-    if release["draft"]:
+        release = make_draft(repo, tag, sha, env["PRODUCT"], given)
+
+    missing = missing_from(repo, release, wanted)
+    # The checksums last: a release that has them has all the rest.
+    for names, then in ((list(installers), installers), ([sums], wanted)):
+        if files := [str(folder / n) for n in names if n in missing]:
+            # Without --clobber: a name taken since the look above is an error.
+            gh("release", "upload", tag, "--repo", repo, *files)
         # As it is now: somebody may have changed or published it meanwhile.
-        release = find_release(repo, tag)
-        if release is None:
-            raise Refused(f"the release {tag} is gone: it was deleted while this ran")
+        release = read_back(repo, tag, then)
     if release["draft"] and is_ours(release, sha):
-        notes = "\n".join(line for line in release["body"].splitlines() if line != mark(sha))
-        gh("release", "edit", tag, "--repo", repo, "--draft=false", "--verify-tag",
-           "--notes", notes.strip())
-    elif release["draft"]:
+        release = publish_draft(repo, tag, sha, wanted, release, given, latest)
+
+    said = f"Uploaded {len(missing)} files to {tag}; {len(wanted) - len(missing)} were already there. All were read back."
+    if release["draft"]:
         print(f"::warning::{tag} is still a draft: it was not made by the kit for this commit, or was held back, "
               "so a person has to publish it. The installers are on it.")
-    print(f"Uploaded {len(upload)} files to {tag}; {len(wanted) - len(upload)} were already there.")
+        return f"{said} {tag} is still a draft, which a person has to publish."
+    return f"{said} {tag} is public. {about_latest(repo, tag, latest, latest_tag(repo))}"
+
+
+def run(folder):
+    try:
+        said = main(folder)
+    except (Refused, subprocess.CalledProcessError) as why:
+        if isinstance(why, subprocess.CalledProcessError):
+            why = f"{' '.join(why.cmd[:3])} failed: {why.stderr.strip()}"
+        why = " ".join(str(why).split())
+        sys.exit(f"::error::{why}. {state(os.environ['GITHUB_REPOSITORY'], os.environ['TAG'])}")
+    print(said)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a", encoding="utf-8") as file:
+            file.write(f"{said}\n")
 
 
 if __name__ == "__main__":
-    try:
-        main(Path(sys.argv[1]))
-    except Refused as why:
-        sys.exit(f"::error::{why}")
-    except subprocess.CalledProcessError as failed:
-        sys.exit(f"::error::{' '.join(failed.cmd[:3])} failed: {failed.stderr.strip()}")
+    run(Path(sys.argv[1]))
