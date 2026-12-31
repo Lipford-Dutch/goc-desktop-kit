@@ -418,7 +418,7 @@ impl ServerProcess {
         log: &Log,
         lock: Lock,
         called: &'static str,
-        made: impl FnOnce(u32),
+        made: impl FnOnce(u32) + Send,
     ) -> Result<Arc<Self>, String> {
         log.trim(LOG_MAX_BYTES);
         let (out, err) = log.outputs();
@@ -772,7 +772,7 @@ mod job {
 /// becomes another one and is still the same process.
 ///
 /// The system itself is asked and no other program, which would take its time: a
-/// server whose app dies before it is noted cannot be stopped by the next start.
+/// server does not run before it is noted.
 ///
 /// Linux counts from the start of the system, in hundredths of a second, so
 /// which start of the system it was belongs to it.
