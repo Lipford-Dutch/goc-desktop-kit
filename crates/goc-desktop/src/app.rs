@@ -1118,6 +1118,11 @@ fn build_window(app: &tauri::App, state: &AppState) -> Result<(), Box<dyn std::e
 }
 
 pub fn run(mut context: tauri::Context<Wry>, shell: Shell) -> tauri::Result<()> {
+    // For the release workflow, which asks the program in each installer.
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
+        println!("{}", context.package_info().version);
+        return Ok(());
+    }
     // Once, before anything else: an update or a move changes the answer.
     let exe = std::env::current_exe().and_then(|exe| exe.canonicalize());
     context.set_assets(Box::new(Launcher::new(&shell.look)));

@@ -3,6 +3,7 @@
 //!
 //! goc-example-server <port> <data folder>
 //! goc-example-server prepare <data folder>
+//! goc-example-server version
 //!
 //! It stops when 127.0.0.1 at the port in GOC_EXAMPLE_CONTROL is asked for
 //! `/stop?token=` and the token there ("<port> <token>"), or without that
@@ -128,6 +129,9 @@ fn cut_off_once(stream: &mut TcpStream) {
 }
 
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("version") {
+        return println!("{}", env!("GOC_EXAMPLE_VERSION"));
+    }
     let mut args = std::env::args().skip(1);
     let (Some(port), Some(data)) = (args.next(), args.next()) else {
         panic!("usage: goc-example-server <port> <data folder>");

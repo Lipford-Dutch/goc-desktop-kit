@@ -29,6 +29,14 @@ on:
         description: 'A file in the app with the entitlements its Mac programs are signed with. Empty for none'
         default: ''
         type: string
+      own_shell:
+        description: 'The desktop app does not use the goc-desktop crate, so its program cannot be asked its version'
+        default: false
+        type: boolean
+      server_version:
+        description: 'What server-version.sh prints: "label", "app" or "app-commit". docs/RELEASE.md has what each is'
+        default: label
+        type: string
       release_tag:
         description: 'For a run started by hand: the tag to build and publish. Empty is a dry run of the commit it was started on'
         default: ''
@@ -82,6 +90,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       label: ${{ steps.meta.outputs.label }}
       version: ${{ steps.version.outputs.version }}
+      server: ${{ steps.version.outputs.server }}
       signed: ${{ steps.meta.outputs.signed }}
       # Handed on from here, before any of the app's code has run.
       entitlements: ${{ steps.entitlements.outputs.plist }}
@@ -114,8 +123,12 @@ jobs:
         env:
           DESKTOP_DIR: ${{ inputs.desktop_dir }}
           PRODUCT: ${{ inputs.product }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          LABEL: ${{ steps.meta.outputs.label }}
           TAG: ${{ steps.meta.outputs.tag }}
-        run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$TAG" >> "$GITHUB_OUTPUT"
+          OWN_SHELL: ${{ inputs.own_shell }}
+          SERVER_VERSION: ${{ inputs.server_version }}
+        run: python3 kit/scripts/check_version.py "app/$DESKTOP_DIR/src-tauri" "$PRODUCT" "$LABEL" "$TAG" >> "$GITHUB_OUTPUT"
       - name: Read the entitlements
         id: entitlements
         if: inputs.entitlements != ''
@@ -132,10 +145,12 @@ jobs:
             echo "::error::This commit has no .github/actions/desktop-stage. A tag from before the app moved to goc-desktop-kit is rebuilt with the workflow at that tag."
             exit 1
           }
-          test -f "app/$DESKTOP_DIR/boot-check.sh" || {
-            echo "::error::This commit has no $DESKTOP_DIR/boot-check.sh."
-            exit 1
-          }
+          for script in boot-check.sh server-version.sh; do
+            test -f "app/$DESKTOP_DIR/$script" || {
+              echo "::error::This commit has no $DESKTOP_DIR/$script."
+              exit 1
+            }
+          done
 
   # What a dry run would otherwise not get to: the questions that resolving a tag
   # and publishing ask GitHub, about the app's newest release. It may only read.
@@ -186,6 +201,15 @@ jobs:
         uses: ./.github/actions/desktop-stage
         with:
           label: ${{ needs.meta.outputs.label }}
+      - name: Check that nothing of an older build is there
+        shell: bash
+        env:
+          TARGET: ${{ inputs.desktop_dir }}/src-tauri/target
+        run: |
+          test ! -e "$TARGET" || {
+            echo "::error::$TARGET is there before the build. The stage action must not restore or make it: an older installer could be taken for this one."
+            exit 1
+          }
       - name: Build
         working-directory: ${{ inputs.desktop_dir }}
         run: tauri build --target aarch64-apple-darwin --bundles app -- --locked
@@ -223,6 +247,15 @@ jobs:
         uses: ./.github/actions/desktop-stage
         with:
           label: ${{ needs.meta.outputs.label }}
+      - name: Check that nothing of an older build is there
+        shell: bash
+        env:
+          TARGET: ${{ inputs.desktop_dir }}/src-tauri/target
+        run: |
+          test ! -e "$TARGET" || {
+            echo "::error::$TARGET is there before the build. The stage action must not restore or make it: an older installer could be taken for this one."
+            exit 1
+          }
       - name: Build
         working-directory: ${{ inputs.desktop_dir }}
         shell: pwsh
@@ -232,12 +265,10 @@ jobs:
       - name: Collect
         shell: bash
         env:
-          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+          BUILT: ${{ inputs.desktop_dir }}/src-tauri/target/release/bundle/nsis/${{ inputs.product }}_${{ needs.meta.outputs.version }}_x64-setup.exe
         run: |
           mkdir unsigned
-          files=("$DESKTOP_DIR"/src-tauri/target/release/bundle/nsis/*-setup.exe)
-          test "${#files[@]}" -eq 1
-          cp "${files[0]}" unsigned/setup.exe
+          cp "$BUILT" unsigned/setup.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: unsigned-windows
@@ -272,6 +303,15 @@ jobs:
         uses: ./.github/actions/desktop-stage
         with:
           label: ${{ needs.meta.outputs.label }}
+      - name: Check that nothing of an older build is there
+        shell: bash
+        env:
+          TARGET: ${{ inputs.desktop_dir }}/src-tauri/target
+        run: |
+          test ! -e "$TARGET" || {
+            echo "::error::$TARGET is there before the build. The stage action must not restore or make it: an older installer could be taken for this one."
+            exit 1
+          }
       - name: Build
         working-directory: ${{ inputs.desktop_dir }}
         env:
@@ -279,15 +319,13 @@ jobs:
         run: tauri build --bundles deb,appimage -- --locked
       - name: Collect
         env:
-          DESKTOP_DIR: ${{ inputs.desktop_dir }}
+          BUNDLE: ${{ inputs.desktop_dir }}/src-tauri/target/release/bundle
+          BUILT: ${{ inputs.product }}_${{ needs.meta.outputs.version }}_amd64
           NAME: ${{ inputs.artifact_prefix }}-${{ needs.meta.outputs.label }}
         run: |
           mkdir dist-desktop
-          bundle="$DESKTOP_DIR/src-tauri/target/release/bundle"
-          debs=("$bundle"/deb/*.deb) images=("$bundle"/appimage/*.AppImage)
-          test "${#debs[@]} ${#images[@]}" = "1 1"
-          cp "${debs[0]}" "dist-desktop/$NAME-Linux-amd64.deb"
-          cp "${images[0]}" "dist-desktop/$NAME-Linux-x86_64.AppImage"
+          cp "$BUNDLE/deb/$BUILT.deb" "dist-desktop/$NAME-Linux-amd64.deb"
+          cp "$BUNDLE/appimage/$BUILT.AppImage" "dist-desktop/$NAME-Linux-x86_64.AppImage"
       - id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -447,6 +485,13 @@ jobs:
         with:
           name: desktop-${{ matrix.platform }}
           path: dist-desktop
+      # What an AppImage leaves to the computer:
+      # https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
+      - name: Install what every Linux desktop has
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          xargs sudo apt-get install -y < scripts/desktop-libraries.txt
       - name: Check the installers
         env:
           VERSION: ${{ needs.meta.outputs.version }}
@@ -454,6 +499,9 @@ jobs:
           PRODUCT: ${{ inputs.product }}
           ENTITLEMENTS: ${{ needs.meta.outputs.entitlements }}
           BOOT_CHECK: app/${{ inputs.desktop_dir }}/boot-check.sh
+          SERVER_VERSION: app/${{ inputs.desktop_dir }}/server-version.sh
+          SERVER_IS: ${{ needs.meta.outputs.server }}
+          OWN_SHELL: ${{ inputs.own_shell }}
         run: bash scripts/check-installers.sh dist-desktop described
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''

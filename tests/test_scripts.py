@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
@@ -198,6 +199,145 @@ mkdir -p "$m/App.app/Contents" && echo old > "$m/App.app/Contents/old" && ln -s 
             self.assertNotEqual(done.returncode, 0)
 
 
+class Ask(unittest.TestCase):
+    """CI runs these on each system, with real programs and the real limit."""
+
+    def ask(self, *command, **env):
+        start = time.monotonic()
+        done = subprocess.run([sys.executable, SCRIPTS / "ask.py", *command], env=os.environ | {"ASK_SECONDS": "3"} | env,
+                              capture_output=True, text=True, check=False)
+        self.assertLess(time.monotonic() - start, 15, "it waited")
+        self.complained = done.stderr
+        return done.returncode, done.stdout.strip()
+
+    def python(self, script, **env):
+        return self.ask(sys.executable, "-c", script, **env)
+
+    def test_what_it_says_is_handed_on(self):
+        self.assertEqual(self.python("print('1.2.3')"), (0, "1.2.3"))
+        self.assertEqual(self.python("import sys; print('1.2.3'); sys.exit(3)"), (1, ""))
+        self.assertEqual(self.python("import sys; print('no library', file=sys.stderr); sys.exit(3)"), (1, ""))
+        self.assertIn("no library", self.complained)
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_a_script_of_the_app_s(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "server version.sh"
+            script.write_text('echo "$1: $(uname -s)"\n', newline="\n")
+            code, said = self.ask("bash", script.as_posix(), "a b")
+            self.assertEqual(code, 0)
+            # On Windows the bash that runs the workflow, not that of a Linux in it.
+            self.assertRegex(said, "^a b: (Linux|Darwin|MINGW|MSYS)")
+            self.assertEqual("Linux" in said, sys.platform == "linux")
+
+    def test_it_does_not_get_what_the_run_knows(self):
+        self.assertEqual(self.python("import os; print(os.environ.get('VERSION'), os.environ.get('GITHUB_REF_NAME'))",
+                                     VERSION="1.2.3", GITHUB_REF_NAME="v1.2.3"), (0, "None None"))
+
+    def test_it_is_not_waited_for_for_ever(self):
+        self.assertEqual(self.python("import time; print(1, flush=True); time.sleep(60)"), (1, ""))
+        ignores = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
+        self.assertEqual(self.python(ignores), (1, ""))
+        # One that it started and that still has the output open.
+        child = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); print(1)"
+        self.assertEqual(self.python(child), (0, "1"))
+        self.assertEqual(self.python(child + "; sys.stdout.flush(); import time; time.sleep(60)"), (1, ""))
+
+
+@unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
+class VersionInside(unittest.TestCase):
+    """check-installers.sh with stand-ins for installers. Every version in one can
+    be set, and is 1.2.3 otherwise; the server's is the tag."""
+
+    PROGRAM = """printf '#!/bin/sh\\n[ "$1" = --version ] && echo "%%s"\\n' "${PROGRAM-1.2.3}" > "%s"; chmod +x "%s" """
+    TOOLS = Compare.TOOLS | {
+        # The checks of links and of entitlements have tests of their own.
+        "python3": f'case "$1" in *list_files.py) exec {sys.executable} "$@" ;; *ask.py) exec {sys.executable} "$@" ;; *same_build.py) exit "${{OTHER_BUILD-0}}" ;; esac',
+        "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr/bin"; ' + PROGRAM % (("$3/usr/bin/app",) * 2)
+        + '; elif [ $# -eq 3 ]; then echo "${DEB-1.2.3}"; else echo "Package: app"; fi',
+        "sudo": "exit 0",
+        "hdiutil": """[ "$1" = attach ] || exit 0
+while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
+mkdir -p "$m/App.app/Contents/MacOS"; ln -s /Applications "$m/Applications"
+""" + PROGRAM % (("$m/App.app/Contents/MacOS/app",) * 2),
+        "plutil": """case "$2" in
+CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;; *) echo app ;; esac""",
+        "sandbox-exec": "exit 0",
+        "pwsh": 'mkdir -p "$TARGET"; touch "$TARGET/uninstall.exe"; ' + PROGRAM % (("$TARGET/app.exe",) * 2)
+        + """; printf 'version installer: %s\\r\\nversion program: %s\\r\\n' "${INSTALLER-1.2.3}" "${INSTALLED-1.2.3}" """,
+    }
+
+    def check(self, system, own_shell=False, server='echo "v1.2.3"', **versions):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            env = Compare.tools(self, tmp / "tools", system) | versions
+            (tmp / "dist").mkdir()
+            files = {"Linux": ["App.deb", "App.AppImage"], "Darwin": ["App.dmg"], "MINGW64_NT": ["App-setup.exe"]}
+            for name in files[system]:
+                (tmp / "dist" / name).write_text(
+                    "#!/bin/sh\nmkdir -p squashfs-root/usr/bin\n" + self.PROGRAM % (("squashfs-root/AppRun",) * 2))
+            (tmp / "boot.sh").write_text("exit 0\n")
+            (tmp / "server.sh").write_text(server + "\n")
+            env |= {
+                "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(), "SIGNED": "false", "PRODUCT": "App", "ENTITLEMENTS": "",
+                "BOOT_CHECK": str(tmp / "boot.sh"), "SERVER_VERSION": str(tmp / "server.sh"),
+                "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
+            }
+            done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
+                                  env=env, capture_output=True, text=True, check=False)
+            summary = tmp / "summary"
+            self.said = done.stdout
+            return done.returncode, done.stderr, summary.read_text() if summary.exists() else ""
+
+    def test_what_is_inside_is_listed(self):
+        for system, count in (("Linux", 5), ("Darwin", 4), ("MINGW64_NT", 4)):
+            with self.subTest(system):
+                code, error, summary = self.check(system)
+                self.assertEqual(code, 0, error)
+                self.assertEqual(len(re.findall(r"(?m)^- .*: \*\*v?1\.2\.3\*\*$", summary)), count, summary)
+
+    def test_another_version_inside_is_refused(self):
+        for system, what in (
+            ("Linux", "DEB"), ("Linux", "PROGRAM"),
+            ("Darwin", "SHORT"), ("Darwin", "BUILD"), ("Darwin", "PROGRAM"),
+            ("MINGW64_NT", "INSTALLER"), ("MINGW64_NT", "INSTALLED"), ("MINGW64_NT", "PROGRAM"),
+        ):
+            for version in ("1.2.2", ""):
+                with self.subTest(system, what=what, version=version):
+                    code, error, _ = self.check(system, **{what: version})
+                    self.assertNotEqual(code, 0)
+                    self.assertIn(f"is version '{version}', not 1.2.3", error)
+        self.assertNotEqual(self.check("Linux", OTHER_BUILD="1")[0], 0)
+
+    def test_an_app_with_its_own_shell_is_not_started(self):
+        for system in ("Linux", "Darwin", "MINGW64_NT"):
+            self.assertEqual(self.check(system, own_shell=True, PROGRAM="a window")[0], 0)
+            self.assertIn("not asked, because the app has a shell of its own", self.said)
+
+    def test_the_server_says_it_itself(self):
+        self.assertEqual(self.check("Linux", server="echo 1.2.3")[0], 0)
+        for server in (
+            "echo v1.2.2", "true", "echo v1.2.3; echo more", "echo v1.2.3 >&2", "echo v1.2.3; exit 1",
+            # What it is given by the run is not what it is.
+            'echo "$VERSION"', 'echo "$SERVER_IS"', 'echo "$GITHUB_REF_NAME"',
+        ):
+            with self.subTest(server):
+                self.assertNotEqual(self.check("Linux", server=server, GITHUB_REF_NAME="v1.2.3")[0], 0)
+
+    @unittest.skipUnless(shutil.which("objcopy") and sys.platform == "linux", "needs programs of Linux")
+    def test_the_programs_of_one_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "first", Path(tmp) / "second"
+            ls = Path(shutil.which("ls")).resolve()
+            for made_from, code in ((ls, 0), (Path(sys.executable).resolve(), 1)):
+                shutil.copy(ls, first)
+                (Path(tmp) / "note").write_text("packed")
+                subprocess.run(["objcopy", "--add-section", f".note.packed={tmp}/note", made_from, second], check=True)
+                done = subprocess.run([sys.executable, SCRIPTS / "same_build.py", first, second],
+                                      capture_output=True, text=True, check=False)
+                self.assertEqual(done.returncode, code, done.stderr)
+
+
 class ResolveRelease(unittest.TestCase):
     def resolve(self, **env):
         with tempfile.TemporaryDirectory() as tmp:
@@ -281,7 +421,8 @@ class ResolveRelease(unittest.TestCase):
 
 
 class CheckVersion(unittest.TestCase):
-    def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App"):
+    def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App", crate="goc-desktop",
+              own="false", says="label", line="\n"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tauri.conf.json").write_text(json.dumps({"productName": "App", "version": conf}))
@@ -289,22 +430,36 @@ class CheckVersion(unittest.TestCase):
             (tmp / "Cargo.lock").write_text(
                 f'[[package]]\nname = "app-desktop"\nversion = "{lock}"\n'
                 '[[package]]\nname = "tauri"\nversion = "2.0.0"\nsource = "registry"\n'
+                f'[[package]]\nname = "{crate}"\nversion = "0.1.0"\n', newline=line,
             )
             run = subprocess.run(
-                [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag],
+                [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag or "dev-1", tag],
+                env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SHA": "1a2b3c4d" * 5},
                 capture_output=True, text=True, check=False,
             )
             return run.stdout.strip() if run.returncode == 0 else None
 
     def test_the_version_is_one_and_the_tag_s(self):
-        self.assertEqual(self.check(), "version=1.2.3")
-        self.assertEqual(self.check(tag="v1.2.3"), "version=1.2.3")
+        self.assertEqual(self.check(), "version=1.2.3\nserver=dev-1")
+        self.assertEqual(self.check(tag="v1.2.3"), "version=1.2.3\nserver=v1.2.3")
+        # Its server says the same in a dry run as with a tag.
+        for tag in ("", "v1.2.3"):
+            self.assertEqual(self.check(tag=tag, says="app"), "version=1.2.3\nserver=1.2.3")
+            self.assertEqual(self.check(tag=tag, says="app-commit"), "version=1.2.3\nserver=1.2.3 1a2b3c4")
         for wrong in (
             {"tag": "v1.2.4"}, {"conf": "1.2.4"}, {"cargo": "1.2.4"}, {"lock": "1.2.4"},
             {"product": "Other"}, {"conf": "1.2", "cargo": "1.2", "lock": "1.2"},
         ):
             with self.subTest(wrong):
                 self.assertIsNone(self.check(**wrong))
+
+    def test_an_app_says_whose_shell_it_has(self):
+        for line in ("\n", "\r\n"):
+            self.assertIsNotNone(self.check(line=line))
+            self.assertIsNotNone(self.check(line=line, crate="other", own="true"))
+            for wrong in ({"own": "true"}, {"crate": "other"}, {"own": ""}, {"own": "True"}, {"says": "tag"}):
+                with self.subTest(wrong, line=line):
+                    self.assertIsNone(self.check(line=line, **wrong))
 
 
 class Plan(unittest.TestCase):
@@ -562,6 +717,15 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   config="$HOME/.config/$id" data="$HOME/.local/share/$id"
 fi
+if [ "$1" = --version ]; then
+  case "${FAIL-}" in
+    "--version stays") sleep 60 ;;
+    "--version failed") echo 0.0.9 ;;
+    "--version starts") echo 0.1.0; mkdir -p "$data" ;;
+    *) echo 0.1.0 ;;
+  esac
+  exit
+fi
 mkdir -p "$config" "$data"
 # The app that comes back, as a rule after the first has gone.
 again() {
@@ -652,6 +816,9 @@ class Smoke(unittest.TestCase):
             ("--smoke-download slow", "quitting with a download under way took"),
             ("--smoke-downloads slow", "quitting with three downloads under way took"),
             ("--smoke-box stays", "it did not end"),
+            ("--version stays", "it did not end"),
+            ("--version failed", "it is not 0.1.0"),
+            ("--version starts", "the app started"),
             ("--smoke exit", "exit code 3"),
         ]:
             with self.subTest(fail):

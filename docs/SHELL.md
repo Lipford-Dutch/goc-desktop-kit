@@ -23,6 +23,11 @@ app. `example/` is the smallest app that uses it.
 a Mac opens the app through a symlink. A build copies the same files next to the
 program it makes, so there is nowhere else to look.
 
+Started with `--version`, the program prints its version and ends without a
+window, a server or a file. The release workflow asks every installer's program
+that way. The crate does it for every app, as the first thing in `run`, so an
+app's `main` must start nothing before it calls that.
+
 A server is asked to stop in one of three ways, and killed if it has not stopped
 in the time the app gives:
 

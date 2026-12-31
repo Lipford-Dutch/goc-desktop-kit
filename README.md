@@ -25,7 +25,8 @@ command that starts its server.
 
 ## Status
 
-Being built. No app uses it yet.
+Being built. Penciled is released with the workflow. No released app uses the
+shell crate yet.
 
 ## Documentation
 

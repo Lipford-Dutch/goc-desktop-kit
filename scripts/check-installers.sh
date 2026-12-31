@@ -4,10 +4,12 @@
 # Usage: check-installers.sh <folder of installers> <out> [describe]
 # With `describe` it only writes what is in them: a release from before a rule
 # may break it. Otherwise these must be set:
-# VERSION: what they must be (empty: not checked). SIGNED: true if they must
-# have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
-# that starts its server from a folder of installed files. ENTITLEMENTS: what
-# its Mac programs must have, as entitlements.py read it.
+# VERSION: what they must be. SIGNED: true if they must have a valid signature. PRODUCT: the app's name. BOOT_CHECK: the app's script
+# that starts its server from a folder of installed files. SERVER_VERSION: the
+# app's script that prints the version of the server in such a folder. SERVER_IS:
+# what that must be. OWN_SHELL: true if the app does not use the kit's crate, so
+# its program cannot be asked. ENTITLEMENTS: what its Mac programs must
+# have, as entitlements.py read it.
 set -euo pipefail
 shopt -s nullglob
 dist="$1" out="$2" checking=true
@@ -35,13 +37,39 @@ fail() {
 list_files() {
   python3 "$(dirname "$0")/list_files.py" "$1"
 }
+# <version found> <what has it> [what it must be]
 check_version() {
-  [ -z "$VERSION" ] || [ "$1" = "$VERSION" ] || fail "$2 is version $1, not $VERSION"
+  "$checking" || return 0
+  local want="${3-$VERSION}"
+  [ "$1" = "$want" ] || fail "$2 is version '$1', not $want"
+  echo "$2: $1"
+  [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "- $2: **$1**" >> "$GITHUB_STEP_SUMMARY"
+}
+# What a program says when it is asked its version.
+ask() {
+  python3 "$(dirname "$0")/ask.py" "$@" | tr -d '\r'
+}
+# <program> <name of the installer>: what the desktop app itself says it is.
+ask_program() {
+  "$checking" || return 0
+  local said
+  if [ "$OWN_SHELL" = true ]; then
+    # Its program would open a window.
+    echo "the program in $2: not asked, because the app has a shell of its own (own_shell)"
+    return 0
+  fi
+  said="$(ask "$1" --version)" || fail "the program in $2 does not say its version"
+  check_version "$said" "the program in $2"
 }
 
 # <installed app> <folder of the app's own files, as Tauri names it to the app>
+# <name of the installer>
 check_programs() {
   "$checking" || return 0
+  local said
+  said="$(ask bash "$SERVER_VERSION" "$2")" || fail "the server in $3 does not say its version"
+  # A tag has a "v", which a server may leave out.
+  check_version "${said#v}" "the server in $3" "${SERVER_IS#v}"
   python3 "$(dirname "$0")/check_links.py" "$1" "$2/resources"
   echo "Starting the server from $2"
   if [ "$(uname -s)" = Darwin ]; then
@@ -54,20 +82,41 @@ check_programs() {
   fi
 }
 
-for deb in "$dist"/*.deb; do
-  root="$work/deb"
-  dpkg-deb -x "$deb" "$root"
-  check_version "$(dpkg-deb -f "$deb" Version)" "$(basename "$deb")"
-  { dpkg-deb -f "$deb" | grep -v '^Installed-Size'; echo; list_files "$root"; } > "$out/deb.txt"
-  check_programs "$root" "$root/usr/lib/${PRODUCT:-}"
-done
-
+# Before what the .deb depends on is there: an AppImage brings that itself, and
+# would otherwise not be missed.
 for image in "$dist"/*.AppImage; do
   cp "$image" "$work/image"
   chmod +x "$work/image"
   (cd "$work" && ./image --appimage-extract > /dev/null)
-  list_files "$work/squashfs-root" > "$out/appimage.txt"
-  check_programs "$work/squashfs-root" "$work/squashfs-root/usr/lib/${PRODUCT:-}"
+  root="$work/squashfs-root" name="$(basename "$image")"
+  list_files "$root" > "$out/appimage.txt"
+  # The way it starts, which leads its program to its libraries.
+  ask_program "$root/AppRun" "$name"
+  check_programs "$root" "$root/usr/lib/${PRODUCT:-}" "$name"
+done
+
+for deb in "$dist"/*.deb; do
+  root="$work/deb"
+  dpkg-deb -x "$deb" "$root"
+  name="$(basename "$deb")"
+  check_version "$(dpkg-deb -f "$deb" Version)" "$name"
+  { dpkg-deb -f "$deb" | grep -v '^Installed-Size'; echo; list_files "$root"; } > "$out/deb.txt"
+  if "$checking"; then
+    # The kit's app has one program.
+    programs=("$root"/usr/bin/*)
+    [ "${#programs[@]}" -eq 1 ] || fail "$name does not have one program"
+    if [ "$OWN_SHELL" != true ]; then
+      echo "Installing what $name depends on, and nothing else"
+      sudo apt-get update > /dev/null
+      sudo apt-get satisfy -y "$(dpkg-deb -f "$deb" Depends)" > /dev/null
+    fi
+    ask_program "${programs[0]}" "$name"
+    # An AppImage has no version of its own, so its program is the one in here.
+    for image in "$dist"/*.AppImage; do
+      python3 "$(dirname "$0")/same_build.py" "${programs[0]}" "$work/squashfs-root/usr/bin/$(basename "${programs[0]}")"
+    done
+  fi
+  check_programs "$root" "$root/usr/lib/${PRODUCT:-}" "$name"
 done
 
 for dmg in "$dist"/*.dmg; do
@@ -79,8 +128,12 @@ for dmg in "$dist"/*.dmg; do
   [ "${#apps[@]}" -eq 1 ] || fail "$(basename "$dmg") does not hold one app"
   app="${apps[0]}"
   [ "$(readlink "$mount/Applications")" = /Applications ] || fail "no Applications link"
-  check_version "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")" "$(basename "$app")"
+  name="$(basename "$dmg")"
   if "$checking"; then
+    for key in CFBundleShortVersionString CFBundleVersion; do
+      check_version "$(plutil -extract "$key" raw -o - "$app/Contents/Info.plist")" "$key in $name"
+    done
+    ask_program "$app/Contents/MacOS/$(plutil -extract CFBundleExecutable raw -o - "$app/Contents/Info.plist")" "$name"
     codesign --verify --deep --strict "$app"
     python3 "$(dirname "$0")/entitlements.py" check "$app"
   fi
@@ -105,18 +158,26 @@ for dmg in "$dist"/*.dmg; do
     list_files "$mount"
   } > "$out/dmg.txt"
   # From the image itself, which cannot be written to.
-  check_programs "$app" "$app/Contents/Resources"
+  check_programs "$app" "$app/Contents/Resources" "$name"
   hdiutil detach "$mount" -force > /dev/null
   mounted=""
 done
 
 for exe in "$dist"/*-setup.exe; do
   target="$work/installed"
-  export EXE TARGET SIGNED VERSION
+  export EXE TARGET SIGNED
   EXE="$(cygpath -w "$exe")" TARGET="$(cygpath -w "$target")"
   pwsh -NoProfile -File "$(dirname "$0")/check-windows.ps1" > "$out/windows.txt"
   list_files "$target" >> "$out/windows.txt"
-  check_programs "$target" "$target"
+  name="$(basename "$exe")"
+  if "$checking"; then
+    check_version "$(sed -n 's/^version installer: //p' "$out/windows.txt" | tr -d '\r')" "$name"
+    check_version "$(sed -n 's/^version program: //p' "$out/windows.txt" | tr -d '\r')" "the installed program of $name"
+    for program in "$target"/*.exe; do
+      [ "$(basename "$program")" = uninstall.exe ] || ask_program "$program" "$name"
+    done
+  fi
+  check_programs "$target" "$target" "$name"
 done
 
 described=("$out"/*.txt)
