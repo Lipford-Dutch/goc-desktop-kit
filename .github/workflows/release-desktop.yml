@@ -105,9 +105,11 @@ jobs:
       macos-runner: macos-15
       ubuntu: '24.04'
       ubuntu-runner: ubuntu-24.04
-      # Windows 10. GitHub has none, so this is the oldest that it does have.
+      # Windows 10. GitHub has none: Windows Server 2022, the oldest that it does
+      # have, is newer. The installers are started on that and on where they are built.
       windows: '10.0'
       windows-runner: windows-2025
+      windows-oldest-runner: windows-2022
       # The newest, for what an AppImage brings from the oldest.
       newest-ubuntu: '26.04'
       # How the window looks comes from the SDK its program is built with.
@@ -479,16 +481,18 @@ jobs:
   # ---------------------------------------------------------------------------
 
   check:
-    name: Check (${{ matrix.platform }})
+    name: Check (${{ matrix.name || matrix.platform }})
     needs: [meta, build-linux, sign-macos, sign-windows]
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: macos, system: macos }
-          - { platform: windows, system: windows }
-          - { platform: linux, system: ubuntu }
-    runs-on: ${{ needs.meta.outputs[format('{0}-runner', matrix.system)] }}
+          # `made`: the job whose upload it checks. publish takes the same ones.
+          - { platform: macos, system: macos, runner: macos-runner, made: sign-macos }
+          - { platform: windows, system: windows, runner: windows-oldest-runner, made: sign-windows }
+          - { platform: windows, system: windows, runner: windows-runner, made: sign-windows, name: newer windows }
+          - { platform: linux, system: ubuntu, runner: ubuntu-runner, made: build-linux }
+    runs-on: ${{ needs.meta.outputs[matrix.runner] }}
     timeout-minutes: 60
     defaults:
       run:
@@ -510,8 +514,17 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: desktop-${{ matrix.platform }}
+          # The very upload that job made, not whatever has its name.
+          artifact-ids: ${{ needs[matrix.made].outputs.artifact }}
           path: dist-desktop
+      - name: Say which files these are
+        env:
+          UPLOAD: ${{ needs[matrix.made].outputs.artifact }}
+          MADE: ${{ matrix.made }}
+        run: |
+          test -n "$UPLOAD"
+          echo "Upload $UPLOAD of $MADE:"
+          openssl dgst -sha256 dist-desktop/*
       # What an AppImage leaves to the computer:
       # https://github.com/AppImageCommunity/pkg2appimage/blob/master/excludelist
       - name: Install what every Linux desktop has
@@ -564,7 +577,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: described-${{ matrix.platform }}
+          name: described-${{ matrix.name || matrix.platform }}
           path: described/
           if-no-files-found: ignore
 

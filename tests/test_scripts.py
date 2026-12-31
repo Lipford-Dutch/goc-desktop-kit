@@ -1201,6 +1201,20 @@ esac
 """
 
 
+class SameFiles(unittest.TestCase):
+    def test_what_is_checked_is_what_is_published(self):
+        """By the upload's id: another upload of the run can have its name."""
+        jobs = re.split(r"^  (?=[a-z-]+:$)", (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text(), flags=re.M)
+        check, publish_job = (next(j for j in jobs if j.startswith(f"{name}:\n")) for name in ("check", "publish"))
+        checked = set(re.findall(r"made: ([a-z-]+)", check))
+        self.assertEqual(checked, set(re.findall(r"needs\.([a-z-]+)\.outputs\.artifact", publish_job)))
+        self.assertEqual(len(checked), 3)
+        self.assertIn("artifact-ids: ${{ needs[matrix.made].outputs.artifact }}", check)
+        for job in (check, publish_job):
+            [download] = re.findall(r"uses: actions/download-artifact.*?(?=\n      - )", job, re.S)
+            self.assertNotRegex(download, r"\n +(name|pattern):")
+
+
 class Smoke(unittest.TestCase):
     """example/smoke.sh must not say that an app passed which did not."""
 
