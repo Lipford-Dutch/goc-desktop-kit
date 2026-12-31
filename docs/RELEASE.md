@@ -161,6 +161,17 @@ version it has:
 The first job stops without it, a dry run too. The text can have up to
 100 kB.
 
+**No app may let the kit make its release yet. Until this is gone, set
+`wait_for_release`.** These have never run against a real release, and a dry run
+cannot prove them:
+
+- `gh release create --draft`
+- `gh release upload` to a draft
+- `gh release edit --draft=false --latest=false`, and that GitHub then leaves the
+  "Latest" mark where it was, also for an app's very first release
+- that GitHub shows each change within half a minute
+- that the notes come back as they were given
+
 ## What it does
 
 | Job | Runs | Has |

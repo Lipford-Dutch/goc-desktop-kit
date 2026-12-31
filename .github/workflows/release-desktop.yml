@@ -8,6 +8,10 @@
 #   only, at the commit the app pinned, and never run anything they were given.
 # - `check` runs the app's server from the finished installers. No secrets.
 # - `publish` can write to the app's releases. It has no other secret.
+#
+# No app may let the kit make its release yet, only set `wait_for_release`: making
+# one as a draft, uploading to it and publishing it have never run against a real
+# release. docs/RELEASE.md, "Who makes the release", names what is not proven.
 name: Release desktop (reusable)
 
 on:
