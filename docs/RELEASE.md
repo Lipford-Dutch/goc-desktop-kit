@@ -146,7 +146,8 @@ older one a repeated run could leave the release a draft
   the caller passed the secrets, and otherwise puts "unsigned" in the names. It
   also rehearses publishing with the app's newest release: it resolves that tag
   and runs the publish script against it, but notes the upload and does not do
-  it. An app without a release, or with none that has a tag like v1.2.3 among
+  it. If `wait_for_release` is set, the first look for the release is answered
+  with "none", so that the script waits once as it does for a new tag. An app without a release, or with none that has a tag like v1.2.3 among
   its newest 100, is told that this was skipped. If `wait_for_release` is set and
   the workflow it names is not on the default branch yet, GitHub may answer with
   a 404, and the rehearsal fails until that workflow is merged.
