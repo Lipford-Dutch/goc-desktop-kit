@@ -234,7 +234,12 @@ older one a repeated run could leave the release a draft
   only sometimes. This does not replace an app's own test.
 - **What runs from its folder** is known by the program's own path, whatever name
   a server gives itself. On Windows it is known by that alone, so a server that is
-  a script for a program outside the folder is not seen there.
+  a script for a program outside the folder is not seen there. On macOS and Linux
+  a program counts too if the folder is in its command line. So one that has
+  nothing to do with the app, but starts like that during the check, can fail it
+  and be asked for a page. It is not ended.
+- **By hand,** kill only a copy of the app that nobody uses, and never with two
+  checks at once: each first ends everything that runs from the app's folder.
 - **On Ubuntu** all that happens in a container with nothing but the package and
   what Ubuntu installs with it. For a `.deb` that is what it depends on, and what
   those packages recommend; on the oldest Ubuntu it is also started without the
