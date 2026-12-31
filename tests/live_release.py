@@ -89,7 +89,9 @@ class Rehearse(unittest.TestCase):
         return said.getvalue()
 
     def test_an_app_s_newest_release(self):
-        self.assertRegex(self.rehearse(REPO), r"Rehearsed with v\S+ at [0-9a-f]{40}\.")
+        said = self.rehearse(REPO)
+        self.assertRegex(said, r"Rehearsed with v\S+ at [0-9a-f]{40}\.")
+        self.assertRegex(said, r"Publishing waited once: Waiting for release\.yml to publish v")
 
     def test_a_workflow_that_is_not_there_fails(self):
         with self.assertRaises(publish.subprocess.CalledProcessError) as failed:

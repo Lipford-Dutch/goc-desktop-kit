@@ -747,8 +747,13 @@ class Plan(unittest.TestCase):
 
 
 class Rehearse(unittest.TestCase):
-    def main(self, releases, found=SHA):
+    def main(self, releases, found=SHA, wait="false", runs=()):
+        self.asked = []
+
         def gh(*args):
+            if "/actions/workflows/release.yml/runs" in args[-1]:
+                self.asked.append(args[-1])
+                return json.dumps({"workflow_runs": list(runs)})
             if "releases?per_page" in args[-1]:
                 return json.dumps([releases] if "--slurp" in args else releases)
             if "/git/ref/tags/" in args[-1]:
@@ -759,7 +764,7 @@ class Rehearse(unittest.TestCase):
                 return json.dumps({"sha": SHA})
             raise AssertionError(args)
 
-        env = {"GITHUB_REPOSITORY": "o/r", "WAIT": "false", "RELEASE_WORKFLOW": "release.yml"}
+        env = {"GITHUB_REPOSITORY": "o/r", "WAIT": wait, "RELEASE_WORKFLOW": "release.yml"}
         said = io.StringIO()
         with mock.patch.object(publish, "gh", gh), mock.patch.object(rehearse, "resolve", lambda *_: found), \
                 mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said):
@@ -787,6 +792,22 @@ class Rehearse(unittest.TestCase):
         self.assertIn(f"Rehearsed with v1.10.0 at {SHA}. Nothing", self.main(releases))
         with self.assertRaisesRegex(publish.Refused, "resolve-release.sh found bbb"):
             self.main(releases, "b" * 40)
+
+    def test_it_waits_once_if_the_app_s_own_workflow_makes_the_release(self):
+        releases = [{"tag_name": "v1.10.0", "draft": False, "assets": []}]
+        waiting = "Waiting for release.yml to publish v1.10.0"
+        self.assertNotIn(waiting, self.main(releases))
+        self.assertEqual(self.asked, [])
+        # That run can have failed after the release was out.
+        for runs in ([], [{"status": "completed", "conclusion": "failure"}]):
+            self.assertIn(f"Publishing waited once: {waiting}", self.main(releases, wait="true", runs=runs))
+            self.assertEqual(len(self.asked), 1)
+
+    def test_a_loop_that_does_not_go_round_is_noticed(self):
+        releases = [{"tag_name": "v1.10.0", "draft": False, "assets": []}]
+        with mock.patch.object(publish, "wait_for_published", lambda *_: releases[0]), \
+                self.assertRaisesRegex(publish.Refused, "waited 0 times"):
+            self.main(releases, wait="true")
 
 
 class Publish(unittest.TestCase):

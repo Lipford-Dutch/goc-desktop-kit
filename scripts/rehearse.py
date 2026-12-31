@@ -4,7 +4,9 @@
 Only a run with a tag gets to `resolve-release.sh`'s and `publish.py`'s questions
 to GitHub. So a dry run asks them about the app's newest release: which commit its
 tag names, pushed and started by hand, and what `publish.py` would do to it. That
-is written down and not done. An app without a release has nothing to ask about.
+is written down and not done. If the app's own workflow makes the release, the
+first look for it is told there is none, so that publishing waits once.
+An app without a release has nothing to ask about.
 
 Usage: rehearse.py, with WAIT, RELEASE_WORKFLOW, GITHUB_REPOSITORY and GH_TOKEN
 set. A token that may only read is enough.
@@ -58,9 +60,11 @@ def only_reads(args):
     return len(rest) == 1 and rest[0].startswith("repos/")
 
 
-def changes(repo, tag, sha, prefix, workflow):
-    """What publish.py would change, with everything it reads read from GitHub."""
-    done, real = [], publish.gh
+def changes(repo, tag, sha, prefix, workflow, waits=True):
+    """What publish.py would change, with everything it reads read from GitHub,
+    but for the first look for a release it waits for."""
+    done, looks, said = [], [], io.StringIO()
+    real, find, failed = publish.gh, publish.find_release, publish.release_run_failed
 
     def gh(*args):
         if only_reads(args):
@@ -68,16 +72,34 @@ def changes(repo, tag, sha, prefix, workflow):
         done.append(args)
         return ""
 
+    def find_later(*where):
+        looks.append(where)
+        if waits and len(looks) == 1:
+            return None
+        found = find(*where)
+        if not found or found["draft"]:
+            raise publish.Refused(f"the release {tag} was not published, or is gone again")
+        return found
+
+    def ask_only(*run):
+        # This release is out, so a run that failed after that is no reason to stop.
+        failed(*run)
+        return False
+
     env = {"GITHUB_REPOSITORY": repo, "TAG": tag, "SHA": sha, "PRODUCT": prefix, "PREFIX": prefix,
-           "WAIT": "true", "RELEASE_WORKFLOW": workflow}
-    # The release is out, so there is nothing to wait for.
+           "WAIT": "true" if waits else "false", "RELEASE_WORKFLOW": workflow}
     with tempfile.TemporaryDirectory() as tmp, mock.patch.object(publish, "gh", gh), \
-            mock.patch.object(publish, "WAIT_MINUTES", 0), mock.patch.dict(os.environ, env), \
-            contextlib.redirect_stdout(io.StringIO()):
-        # What it prints is left out: it would say that it uploaded.
+            mock.patch.multiple(publish, find_release=find_later, release_run_failed=ask_only, POLL_SECONDS=1), \
+            mock.patch.dict(os.environ, env), contextlib.redirect_stdout(said):
+        # Of what it prints only the waiting is shown: it would say that it uploaded.
         for name in publish.expected_names(prefix, tag):
             (Path(tmp) / name).write_text(name)
         publish.main(Path(tmp))
+    waited = [line for line in said.getvalue().splitlines() if line.startswith("Waiting for ")]
+    if len(waited) != waits:
+        raise publish.Refused(f"publishing waited {len(waited)} times for {tag}, and not {int(waits)}")
+    if waited:
+        print(f"Publishing waited once: {waited[0]}")
     return done
 
 
@@ -110,10 +132,8 @@ def main():
         found = resolve(repo, tag, pushed)
         if found != sha:
             raise publish.Refused(f"{tag} names {sha}, and resolve-release.sh found {found}")
-    if os.environ["WAIT"] == "true":
-        # Fails if the app has no workflow of that name.
-        publish.release_run_failed(repo, workflow, sha)
-    done = changes(repo, tag, sha, PREFIX, workflow)
+    # If it waits, this fails for an app without a workflow of that name.
+    done = changes(repo, tag, sha, PREFIX, workflow, os.environ["WAIT"] == "true")
     if [call[:3] for call in done] != [("release", "upload", tag)]:
         raise publish.Refused(f"publishing to {tag} would not only add files: {done}")
     print("Publishing would add: " + ", ".join(Path(f).name for f in done[0][5:]))
