@@ -263,7 +263,10 @@ cannot prove them:
 |---|---|---|---|
 | macOS | macOS 15 or newer, Apple silicon | `macos-15` | `macos-15` |
 | Linux | Ubuntu 24.04 or newer, 64-bit Intel or AMD | `ubuntu-24.04` | Plain Ubuntu 24.04 and 26.04 |
-| Windows | Windows 10 or newer, 64-bit | `windows-2025` | `windows-2025` |
+| Windows | Windows 10 or newer, 64-bit | `windows-2025` | `windows-2022` and `windows-2025` |
+
+GitHub has no Windows 10. Windows Server 2022, the oldest it has, is newer than
+that, so nothing here proves that an app starts on Windows 10.
 
 - **They are the same for all apps** and stand in one place, the outputs of the
   first job in `release-desktop.yml`. No input changes them.
