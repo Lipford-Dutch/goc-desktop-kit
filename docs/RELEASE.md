@@ -230,8 +230,11 @@ older one a repeated run could leave the release a draft
 - **Every app is killed while it opens,** at five moments between its first process
   and its first page. With `with-app` nothing from its folder may be left 20
   seconds later; with `next-start` nothing of that may be left after the next
-  start. Five tries find a fault that shows in every third start about nine times
-  in ten. They do not replace the fix in the app.
+  start. The log has the moments. At best that finds most of the faults that show
+  only sometimes. This does not replace an app's own test.
+- **What runs from its folder** is known by the program's own path, whatever name
+  a server gives itself. On Windows it is known by that alone, so a server that is
+  a script for a program outside the folder is not seen there.
 - **On Ubuntu** all that happens in a container with nothing but the package and
   what Ubuntu installs with it. For a `.deb` that is what it depends on, and what
   those packages recommend; on the oldest Ubuntu it is also started without the

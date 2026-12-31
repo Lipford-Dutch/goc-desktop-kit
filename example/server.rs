@@ -128,6 +128,25 @@ fn cut_off_once(stream: &mut TcpStream) {
     }
 }
 
+/// For the check that kills the app: a list of what runs then shows this name
+/// and nothing of the program or its folder, as with Puma.
+#[cfg(unix)]
+fn take_another_name(port: &str, data: &str) {
+    use std::os::unix::process::CommandExt;
+    const NAME: &str = "goc (tcp://127.0.0.1) [example]";
+    if std::env::var_os("GOC_EXAMPLE_RENAMED").is_none()
+        || std::env::args().next().as_deref() == Some(NAME)
+    {
+        return;
+    }
+    let program = std::env::current_exe().expect("no program");
+    let failed = std::process::Command::new(program)
+        .arg0(NAME)
+        .args([port, data])
+        .exec();
+    panic!("{failed}");
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("version") {
         return println!("{}", env!("GOC_EXAMPLE_VERSION"));
@@ -136,6 +155,8 @@ fn main() {
     let (Some(port), Some(data)) = (args.next(), args.next()) else {
         panic!("usage: goc-example-server <port> <data folder>");
     };
+    #[cfg(unix)]
+    take_another_name(&port, &data);
     if port == "prepare" {
         return prepare(data.into());
     }

@@ -26,6 +26,7 @@ sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
 import check_oldest  # noqa: E402
 import entitlements  # noqa: E402
+import kill_opening  # noqa: E402
 import publish  # noqa: E402
 import rehearse  # noqa: E402
 
@@ -334,7 +335,7 @@ if {replaces} and left.exists():
     try: os.kill(int(left.read_text()), signal.SIGKILL)
     except ProcessLookupError: pass
 time.sleep(0.3)
-server = subprocess.Popen([sys.executable, {server!r}], stdin=subprocess.PIPE)
+server = subprocess.Popen({server!r}, stdin=subprocess.PIPE)
 left.write_text(str(server.pid))
 server.wait()
 """
@@ -351,18 +352,52 @@ class Page(http.server.BaseHTTPRequestHandler):
 socketserver.TCPServer(("127.0.0.1", 0), Page).serve_forever()
 """
 
-    def kill(self, promise, hears=False, replaces=False):
+    # Something that starts just when the app is killed at the last moment.
+    LATE = """
+kill, kills = k.App.kill, []
+def late(app):
+    kills.append(1)
+    if len(kills) == 11: subprocess.Popen([sys.executable, sys.argv[2] + "/server.py"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kill(app)
+k.App.kill = late
+"""
+
+    def kill(self, promise, hears=False, replaces=False, becomes=False, late=False):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp).resolve()
             (tmp / "resources").mkdir()
             server, app, left = tmp / "resources/server.py", tmp / "app", tmp / "left"
             server.write_text(self.SERVER.format(hears=hears))
-            app.write_text(self.APP.format(python=sys.executable, server=str(server), left=str(left), replaces=replaces))
+            command = [sys.executable, str(server)]
+            if becomes:
+                # It starts in the app's folder, and then is a program outside it.
+                server = server.rename(tmp / "server.py")
+                command = [str(tmp / "resources/start")]
+                Path(command[0]).write_text(f"#!/bin/sh\nsleep 0.3\nexec '{sys.executable}' '{server}'\n")
+                Path(command[0]).chmod(0o755)
+            app.write_text(self.APP.format(python=sys.executable, server=command, left=str(left), replaces=replaces))
             app.chmod(0o755)
-            code = "import sys, kill_opening as k; k.LEFT = 2; k.main(*sys.argv[1:])"
+            asked = []
+
+            class Stranger(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    asked.append(self.path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"Another program's page")
+
+            # It begins to listen while the check runs.
+            stranger = ThreadingHTTPServer(("127.0.0.1", 0), Stranger, bind_and_activate=False)
+            threading.Timer(1, lambda: (stranger.server_bind(), stranger.server_activate(), stranger.serve_forever())).start()
+            code = f"import subprocess, sys, kill_opening as k; k.LEFT = 2\n{self.LATE * late}\nk.main(*sys.argv[1:])"
             done = subprocess.run([sys.executable, "-c", code, app, tmp / "resources", promise], cwd=SCRIPTS,
                                   capture_output=True, text=True, check=False)
             subprocess.run(["pkill", "-9", "-f", str(server)], check=False)
+            time.sleep(1)
+            stranger.shutdown()
+            stranger.server_close()
+            self.assertEqual(asked, [])
             return done.returncode, done.stdout + done.stderr
 
     def test_a_promise_that_is_kept(self):
@@ -372,11 +407,60 @@ socketserver.TCPServer(("127.0.0.1", 0), Page).serve_forever()
             self.assertEqual(said.count("nothing is left"), 5, said)
 
     def test_a_promise_that_is_not(self):
-        for promise, app in (("with-app", {"replaces": True}), ("next-start", {})):
+        for promise, app in (("with-app", {"replaces": True}), ("next-start", {}), ("with-app", {"becomes": True}),
+                             ("next-start", {"becomes": True}), ("next-start", {"replaces": True, "late": True})):
             code, said = self.kill(promise, **app)
             self.assertNotEqual(code, 0, said)
             self.assertIn("leaves this running", said)
             self.assertIn("server.py", said)
+
+
+class Processes(unittest.TestCase):
+    """CI runs these on each system too."""
+
+    def test_a_program_is_known_by_its_path_whatever_it_calls_itself(self):
+        name = "puma 8.1.4 (tcp://127.0.0.1:0) [app]"
+        with subprocess.Popen([name, "-c", "import time; time.sleep(60)"], executable=sys.executable) as run:
+            time.sleep(1)
+            found = {key: path for key, (path, _) in kill_opening.processes().items() if key[0] == run.pid}
+            again = {key for key in kill_opening.processes() if key[0] == run.pid}
+            run.kill()
+        self.assertEqual(len(found), 1)
+        self.assertEqual(again, set(found))
+        self.assertIn(os.path.realpath(sys.base_prefix).lower(), *(path.lower() for path in found.values()))
+        self.assertNotIn(run.pid, [pid for pid, _ in kill_opening.processes()])
+
+    def test_a_port_belongs_to_the_process_that_listens(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as mine:
+            self.assertIn(mine.server_port, kill_opening.ports([os.getpid()]))
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as other:
+                self.assertNotIn(mine.server_port, kill_opening.ports([other.pid]))
+                other.kill()
+
+    def test_a_folder_whose_name_begins_the_same_is_another_one(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            folder = os.path.realpath(tmp)
+            app = kill_opening.App(os.path.join(folder, "app"), tmp)
+        self.assertTrue(app.has(os.path.join(folder, "bin", "server")))
+        self.assertFalse(app.has(os.path.join(folder + "2", "bin", "server")))
+
+    def test_only_what_an_earlier_start_left_is_ended_first(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            app = os.path.join(os.path.realpath(tmp), "App")
+            program, server = os.path.join(app, "app"), os.path.join(app, "bin", "server")
+            runs = {(1, 1): (server, ""), (2, 1): (program, ""), (3, 1): (os.path.join(app, "bin2", "server"), ""),
+                    (4, 1): (program + "2", ""), (5, 1): ("/bin/sh", f"sh {server}")}
+            with mock.patch.object(kill_opening, "processes", lambda: dict(runs)), \
+                    mock.patch.object(os, "kill", lambda pid, _: runs.pop((pid, 1))):
+                kill_opening.App(program, os.path.join(app, "bin"))
+        self.assertEqual([pid for pid, _ in runs], [3, 4, 5])
+
+    def test_one_look_without_a_server_is_not_enough(self):
+        app = kill_opening.App.__new__(kill_opening.App)
+        looks = iter([{}, {(1, 1): ("server", "")}])
+        app.own = lambda: next(looks)
+        with mock.patch.object(kill_opening, "LEFT", -1), mock.patch.object(time, "sleep"):
+            self.assertEqual(app.gone(), {(1, 1): ("server", "")})
 
 
 class Entitlements(unittest.TestCase):
