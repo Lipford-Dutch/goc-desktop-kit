@@ -24,7 +24,7 @@ jobs:
   reads:
     name: Read real tags and a real release
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,3 +47,8 @@ jobs:
       entitlements: example/entitlements.plist
       # Its server is asked to stop by a request. CI tries the other promise.
       server_ends: next-start
+      # An app's come from its changelog.
+      release_notes: |
+        **The example has one page.** It shows what the shell can do.
+
+        - Nothing of this is ever published.

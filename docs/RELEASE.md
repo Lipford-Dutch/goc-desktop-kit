@@ -1,7 +1,8 @@
 # The release workflow
 
 `.github/workflows/release-desktop.yml` turns one commit of an app into four
-installers and, for a tag, attaches them to its GitHub release.
+installers and, for a tag, attaches them to its GitHub release. It publishes a
+release that it made itself, and never marks one Latest: a person does.
 
 ## What an app has
 
@@ -130,11 +131,46 @@ The kit signs what it is given and removes nothing. An app that bundles `.gem`
 archives or `.dSYM` folders deletes them in its stage action, or Apple refuses
 the unsigned programs inside them.
 
-`wait_for_release` is for an app whose release is made by another of its
-workflows. Without it the kit makes the release itself. That needs a kit from
-[#37](https://github.com/Lipford-Dutch/goc-desktop-kit/pull/37) or later; with an
-older one a repeated run could leave the release a draft
-([#35](https://github.com/Lipford-Dutch/goc-desktop-kit/issues/35)).
+**Who makes the release.** With `wait_for_release` another workflow of the app
+does, and the kit adds its files once that release is public. Without it the kit
+makes the release, and then needs `release_notes`: the text of it, from the app's
+changelog. A job of the app writes that before the kit starts, which is also where
+the app says that the tag is the version in its own code. The job stops if the
+changelog has nothing about the version. In a dry run it gives the text of the
+version it has:
+
+```yaml
+  preflight:
+    runs-on: ubuntu-latest
+    outputs:
+      notes: ${{ steps.notes.outputs.text }}
+    steps:
+      # Check out the app, and check the tag.
+      - id: notes
+        run: |
+          text="$(scripts/release-notes.sh)" # The app's own.
+          end="$(openssl rand -hex 16)"
+          printf 'text<<%s\n%s\n%s\n' "$end" "$text" "$end" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: [checks, preflight]
+    with:
+      release_notes: ${{ needs.preflight.outputs.notes }}
+```
+
+The first job stops without it, a dry run too. The text can have up to
+100 kB.
+
+**No app may let the kit make its release yet. Until this is gone, set
+`wait_for_release`.** These have never run against a real release, and a dry run
+cannot prove them:
+
+- `gh release create --draft`
+- `gh release upload` to a draft
+- `gh release edit --draft=false --latest=false`, and that GitHub then leaves the
+  "Latest" mark where it was, also for an app's very first release
+- that GitHub shows each change within half a minute
+- that the notes come back as they were given
 
 ## What it does
 
@@ -151,29 +187,54 @@ older one a repeated run could leave the release a draft
   by hand that publishes must be started from the default branch.
 - **No tag is a dry run**: the same jobs, with nothing published. It signs if
   the caller passed the secrets, and otherwise puts "unsigned" in the names. It
-  also rehearses publishing with the app's newest release: it resolves that tag
-  and runs the publish script against it, but notes the upload and does not do
-  it. If `wait_for_release` is set, the first look for the release is answered
-  with "none", so that the script waits once as it does for a new tag. An app without a release, or with none that has a tag like v1.2.3 among
-  its newest 100, is told that this was skipped. If `wait_for_release` is set and
+  also rehearses publishing on the app's newest release: it resolves that tag and
+  runs the publish script, but notes what that would change and does not do it.
+  That is played three times: as if the release were not out yet, so the kit makes
+  it, or waits for it once if `wait_for_release` is set; with the release's own
+  four installers, downloaded again, which must all be skipped; and with others
+  under their names, which must be refused. The last two are skipped, and said to
+  be, if that release does not have the four names. An app without a release, or
+  with none that has a tag like v1.2.3 among its newest 100, is told that this was
+  skipped. If `wait_for_release` is set and
   the workflow it names is not on the default branch yet, GitHub may answer with
   a 404, and the rehearsal fails until that workflow is merged.
 - **The version** in `tauri.conf.json`, `Cargo.toml` and `Cargo.lock` must be
   the same, and must be the tag's.
-- **A release is all four files and their checksums, or none.** A file on a
-  published release is never replaced: the run fails and uploads nothing. If an
-  upload broke off, use "Re-run failed jobs" on that run: it has the same files,
+- **A file on a release is never replaced or deleted,** on a draft too. The same
+  file is skipped. If one is there and differs, the run fails and uploads nothing.
+- **All files are read back.** The four installers go up first. GitHub must show
+  each of them whole and with our SHA-256 before the checksums follow, so a release
+  that has the checksums is finished. GitHub gets half a minute to show a change.
+- **If a run breaks off,** use "Re-run failed jobs" on it: it has the same files,
   skips those that are up and adds the rest. A new run signs new files, and is
-  refused if one of the names is taken.
-- **A release that the kit makes** is a draft until all five files are on it. If
-  the run breaks off before that, "Re-run failed jobs" finishes and publishes
-  it. The kit knows its own draft by a hidden line in the notes that names the
+  refused if one of the names is taken. If an upload itself broke off, GitHub can
+  keep a part of the file under its name. Then the log has the command that deletes
+  that one, for a person to run first.
+- **When it stops, it says what people can see:** no release, a draft, or a public
+  one. If it stops after publishing was tried, it says that the release may be
+  public, whatever a list shows, and which page to open without being signed in.
+- **A release that was public before the run** gets a warning, except with
+  `wait_for_release`: "Re-run failed jobs" ends well after an attempt that
+  published and then stopped, but what that one said still holds. It also warns if
+  the notes are not the ones it was given, or if the release is marked "Latest".
+- **A release that the kit makes** is a draft until all five files are on it and
+  read back. It is not published if any other file is on it. If the run breaks off
+  before that, "Re-run failed jobs" finishes and publishes it. The kit knows its own draft by a hidden line in the notes that names the
   commit, and by who made it. The line is gone when the release is out. To hold
   the release back, take the line out of the draft's notes. Any other draft gets
   the files and stays a draft, and the run warns that a person has to publish it.
+  If somebody changed the notes of the kit's draft, theirs are kept, and the run
+  says so.
+- **It is published without the "Latest" mark.** The run looks which release has it
+  just before and after, and fails with the command that puts it back if it moved. Then
+  a person downloads and opens the installers, reads the version inside, and only
+  then runs the command in the run's summary. Until that, `releases/latest` leads
+  to the older version on purpose. Make no other edit of the release before that:
+  it can move the mark.
 - **One publish job per tag runs at a time**; others wait their turn.
 - **A tag that is moved during a run** ends it before anything is signed, or
-  before anything is uploaded if it is moved after that.
+  before anything is uploaded if it is moved after that. It is looked at once more
+  just before the release is published.
 - **A release that is there already** only gets these five files. Its own files,
   notes, title and "Latest" mark stay as they are.
 - **The version inside** every installer must be the one being built, or the run
