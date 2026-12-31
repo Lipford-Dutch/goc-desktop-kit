@@ -9,6 +9,7 @@ import os
 import plistlib
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -25,10 +26,13 @@ sys.path.insert(0, str(SCRIPTS))
 import check_links  # noqa: E402
 import check_oldest  # noqa: E402
 import entitlements  # noqa: E402
+import kill_opening  # noqa: E402
 import publish  # noqa: E402
 import rehearse  # noqa: E402
 
 SHA = "a" * 40
+# A server of Python's asks for this computer's name, which takes macOS half a minute.
+socket.getfqdn = lambda *_: "localhost"
 
 
 class CheckLinks(unittest.TestCase):
@@ -220,12 +224,14 @@ class StartScripts(unittest.TestCase):
   *State.Pid*) echo 1 ;;
   *"test -e /tmp/ended") exit 1 ;;
   *"cat /proc/net/tcp") printf '0: 0100007F:%04X 0:0 0A 0\\n' "$PORT" ;;
+  *kill_opening.py*) exit "$KILLED" ;;
 esac""",
     }
     MACOS = {
         "hdiutil": "", "ditto": "", "open": "", "sw_vers": "echo 15.0",
         "pgrep": '[ "$1" != -f ] || echo "$APP"',
-        "lsof": 'echo "n127.0.0.1:$PORT"',
+        "lsof": 'echo "n127.0.0.1:$PORT"', "plutil": "echo App",
+        "python3": 'case "$1" in *kill_opening.py) exit "$KILLED" ;; esac; exec "$PYTHON" "$@"',
     }
     WINDOWS = """
 function Get-Item { [pscustomobject]@{ FullName = "x"; Name = "App-setup.exe" } }
@@ -239,14 +245,17 @@ function Get-CimInstance {
 function Get-NetTCPConnection { [pscustomobject]@{ OwningProcess = 1; LocalPort = $env:PORT } }
 function Stop-Process {}
 function Start-Sleep {}
-function python { & $env:PYTHON @args }
+function python {
+  if ($args[0] -like "*kill_opening.py") { $global:LASTEXITCODE = [int]$env:KILLED } else { & $env:PYTHON @args }
+}
 & $env:SCRIPT x
 exit $LASTEXITCODE
 """
 
-    def start(self, system, *answers):
+    def start(self, system, *answers, killed=0):
         """Its exit code and what it says about a server with these answers to
-        `/`, one after the other. After the last one it hangs up."""
+        `/`, one after the other. After the last one it hangs up. `killed` is how
+        killing it while it opens ends, which has its own tests."""
         left = list(answers)
 
         class Server(BaseHTTPRequestHandler):
@@ -266,17 +275,18 @@ exit $LASTEXITCODE
         with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Server) as server:
             threading.Thread(target=server.serve_forever, daemon=True).start()
             app = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
-            env = os.environ | {"PORT": str(server.server_port), "APP": str(app.pid), "HOME": tmp, "PRODUCT": "App"}
+            env = os.environ | {"PORT": str(server.server_port), "APP": str(app.pid), "HOME": tmp, "PRODUCT": "App",
+                                "PYTHON": sys.executable, "KILLED": str(killed), "SERVER_ENDS": "with-app"}
             if system == "windows":
                 (Path(tmp) / "test.ps1").write_text(self.WINDOWS)
                 command = ["pwsh", "-NoProfile", "-File", f"{tmp}/test.ps1"]
-                env |= {"PYTHON": sys.executable, "SCRIPT": str(SCRIPTS / "start-windows.ps1")}
+                env["SCRIPT"] = str(SCRIPTS / "start-windows.ps1")
             else:
                 stands_in = {"linux": self.LINUX, "macos": self.MACOS}[system] | {"sleep": ""}
                 for name, script in stands_in.items():
                     (Path(tmp) / name).write_text(f"#!/bin/bash\n{script}\n")
                     (Path(tmp) / name).chmod(0o755)
-                command = ["bash", SCRIPTS / f"start-{system}.sh", f"{tmp}/App.file", "24.04"]
+                command = ["bash", SCRIPTS / f"start-{system}.sh", f"{tmp}/App.file", "24.04", "killed"]
                 env["PATH"] = f"{tmp}{os.pathsep}{env['PATH']}"
             try:
                 done = subprocess.run(command, env=env, capture_output=True, text=True, check=False, timeout=100)
@@ -299,6 +309,7 @@ exit $LASTEXITCODE
                 self.assertIn(says, said)
                 self.assertEqual(ended, code, said)
                 self.assertEqual("it runs" in said, code == 0, said)
+        self.assertEqual(self.start(system, good, good, killed=1)[0], 1)
 
     @unittest.skipUnless(sys.platform == "linux", "needs a newer bash than macOS has")
     def test_linux(self):
@@ -311,6 +322,145 @@ exit $LASTEXITCODE
     @unittest.skipUnless(shutil.which("pwsh"), "needs PowerShell")
     def test_windows(self):
         self.check("windows")
+
+
+@unittest.skipUnless(os.name == "posix", "CI does it with the real example there")
+class KillOpening(unittest.TestCase):
+    """With an app that starts a server, and one that stops it at its next start."""
+
+    APP = """#!{python}
+import os, pathlib, signal, subprocess, sys, time
+left = pathlib.Path({left!r})
+if {replaces} and left.exists():
+    try: os.kill(int(left.read_text()), signal.SIGKILL)
+    except ProcessLookupError: pass
+time.sleep(0.3)
+server = subprocess.Popen({server!r}, stdin=subprocess.PIPE)
+left.write_text(str(server.pid))
+server.wait()
+"""
+    SERVER = """import http.server, os, socketserver, sys, threading, time
+def end():
+    sys.stdin.buffer.read()
+    if {hears}: os._exit(0)
+time.sleep(0.3)
+threading.Thread(target=end, daemon=True).start()
+class Page(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(b"hello")
+    def log_message(self, *_): pass
+socketserver.TCPServer(("127.0.0.1", 0), Page).serve_forever()
+"""
+
+    # Something that starts just when the app is killed at the last moment.
+    LATE = """
+kill, kills = k.App.kill, []
+def late(app):
+    kills.append(1)
+    if len(kills) == 11: subprocess.Popen([sys.executable, sys.argv[2] + "/server.py"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    kill(app)
+k.App.kill = late
+"""
+
+    def kill(self, promise, hears=False, replaces=False, becomes=False, late=False):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            (tmp / "resources").mkdir()
+            server, app, left = tmp / "resources/server.py", tmp / "app", tmp / "left"
+            server.write_text(self.SERVER.format(hears=hears))
+            command = [sys.executable, str(server)]
+            if becomes:
+                # It starts in the app's folder, and then is a program outside it.
+                server = server.rename(tmp / "server.py")
+                command = [str(tmp / "resources/start")]
+                Path(command[0]).write_text(f"#!/bin/sh\nsleep 0.3\nexec '{sys.executable}' '{server}'\n")
+                Path(command[0]).chmod(0o755)
+            app.write_text(self.APP.format(python=sys.executable, server=command, left=str(left), replaces=replaces))
+            app.chmod(0o755)
+            asked = []
+
+            class Stranger(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    asked.append(self.path)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html")
+                    self.end_headers()
+                    self.wfile.write(b"Another program's page")
+
+            # It begins to listen while the check runs.
+            stranger = ThreadingHTTPServer(("127.0.0.1", 0), Stranger, bind_and_activate=False)
+            threading.Timer(1, lambda: (stranger.server_bind(), stranger.server_activate(), stranger.serve_forever())).start()
+            code = f"import subprocess, sys, kill_opening as k; k.LEFT = 2\n{self.LATE * late}\nk.main(*sys.argv[1:])"
+            done = subprocess.run([sys.executable, "-c", code, app, tmp / "resources", promise], cwd=SCRIPTS,
+                                  capture_output=True, text=True, check=False)
+            subprocess.run(["pkill", "-9", "-f", str(server)], check=False)
+            time.sleep(1)
+            stranger.shutdown()
+            stranger.server_close()
+            self.assertEqual(asked, [])
+            return done.returncode, done.stdout + done.stderr
+
+    def test_a_promise_that_is_kept(self):
+        for promise, app in (("with-app", {"hears": True}), ("next-start", {"replaces": True})):
+            code, said = self.kill(promise, **app)
+            self.assertEqual(code, 0, said)
+            self.assertEqual(said.count("nothing is left"), 5, said)
+
+    def test_a_promise_that_is_not(self):
+        for promise, app in (("with-app", {"replaces": True}), ("next-start", {}), ("with-app", {"becomes": True}),
+                             ("next-start", {"becomes": True}), ("next-start", {"replaces": True, "late": True})):
+            code, said = self.kill(promise, **app)
+            self.assertNotEqual(code, 0, said)
+            self.assertIn("leaves this running", said)
+            self.assertIn("server.py", said)
+
+
+class Processes(unittest.TestCase):
+    """CI runs these on each system too."""
+
+    def test_a_program_is_known_by_its_path_whatever_it_calls_itself(self):
+        name = "puma 8.1.4 (tcp://127.0.0.1:0) [app]"
+        with subprocess.Popen([name, "-c", "import time; time.sleep(60)"], executable=sys.executable) as run:
+            time.sleep(1)
+            found = {key: path for key, (path, _) in kill_opening.processes().items() if key[0] == run.pid}
+            again = {key for key in kill_opening.processes() if key[0] == run.pid}
+            run.kill()
+        self.assertEqual(len(found), 1)
+        self.assertEqual(again, set(found))
+        self.assertIn(os.path.realpath(sys.base_prefix).lower(), *(path.lower() for path in found.values()))
+        self.assertNotIn(run.pid, [pid for pid, _ in kill_opening.processes()])
+
+    def test_a_port_belongs_to_the_process_that_listens(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler) as mine:
+            self.assertIn(mine.server_port, kill_opening.ports([os.getpid()]))
+            with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"]) as other:
+                self.assertNotIn(mine.server_port, kill_opening.ports([other.pid]))
+                other.kill()
+
+    def test_a_folder_whose_name_begins_the_same_is_another_one(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            folder = os.path.realpath(tmp)
+            app = kill_opening.App(os.path.join(folder, "app"), tmp)
+        self.assertTrue(app.has(os.path.join(folder, "bin", "server")))
+        self.assertFalse(app.has(os.path.join(folder + "2", "bin", "server")))
+
+    def test_only_what_an_earlier_start_left_is_ended_first(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(io.StringIO()):
+            app = os.path.join(os.path.realpath(tmp), "App")
+            program, server = os.path.join(app, "app"), os.path.join(app, "bin", "server")
+            runs = {(1, 1): (server, ""), (2, 1): (program, ""), (3, 1): (os.path.join(app, "bin2", "server"), ""),
+                    (4, 1): (program + "2", ""), (5, 1): ("/bin/sh", f"sh {server}")}
+            with mock.patch.object(kill_opening, "processes", lambda: dict(runs)), \
+                    mock.patch.object(os, "kill", lambda pid, _: runs.pop((pid, 1))):
+                kill_opening.App(program, os.path.join(app, "bin"))
+        self.assertEqual([pid for pid, _ in runs], [3, 4, 5])
+
+    def test_one_look_without_a_server_is_not_enough(self):
+        app = kill_opening.App.__new__(kill_opening.App)
+        looks = iter([{}, {(1, 1): ("server", "")}])
+        app.own = lambda: next(looks)
+        with mock.patch.object(kill_opening, "LEFT", -1), mock.patch.object(time, "sleep"):
+            self.assertEqual(app.gone(), {(1, 1): ("server", "")})
 
 
 class Entitlements(unittest.TestCase):
@@ -679,7 +829,7 @@ class ResolveRelease(unittest.TestCase):
 
 class CheckVersion(unittest.TestCase):
     def check(self, tag="", conf="1.2.3", cargo="1.2.3", lock="1.2.3", product="App", crate="goc-desktop",
-              own="false", says="label", line="\n"):
+              own="false", says="label", ends="with-app", line="\n"):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             (tmp / "tauri.conf.json").write_text(json.dumps({"productName": "App", "version": conf}))
@@ -691,7 +841,7 @@ class CheckVersion(unittest.TestCase):
             )
             run = subprocess.run(
                 [sys.executable, SCRIPTS / "check_version.py", tmp, product, tag or "dev-1", tag],
-                env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SHA": "1a2b3c4d" * 5},
+                env=os.environ | {"OWN_SHELL": own, "SERVER_VERSION": says, "SERVER_ENDS": ends, "SHA": "1a2b3c4d" * 5},
                 capture_output=True, text=True, check=False,
             )
             return run.stdout.strip() if run.returncode == 0 else None
@@ -714,7 +864,7 @@ class CheckVersion(unittest.TestCase):
         for line in ("\n", "\r\n"):
             self.assertIsNotNone(self.check(line=line))
             self.assertIsNotNone(self.check(line=line, crate="other", own="true"))
-            for wrong in ({"own": "true"}, {"crate": "other"}, {"own": ""}, {"own": "True"}, {"says": "tag"}):
+            for wrong in ({"own": "true"}, {"crate": "other"}, {"own": ""}, {"own": "True"}, {"says": "tag"}, {"ends": "never"}):
                 with self.subTest(wrong, line=line):
                     self.assertIsNone(self.check(line=line, **wrong))
 

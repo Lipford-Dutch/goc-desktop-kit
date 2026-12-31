@@ -104,6 +104,12 @@ And `own_shell: true` in the caller, if the desktop app does not use the
 `goc-desktop` crate. Its program is then not asked for its version. The first job
 fails if `Cargo.lock` says otherwise, in either case.
 
+And `server_ends` in the caller: what becomes of the server if the app is killed.
+`with-app`, the default, is for an app with `StopMethod::CloseInput`: the server
+ends too. With the other ways it is `next-start`: the server runs on until the
+app is started again, which stops it. This input came later than the others: a kit
+whose `release-desktop.yml` does not have it refuses it.
+
 **Add all this in the same pull request that pins a kit with this rule**
 ([#38](https://github.com/Lipford-Dutch/goc-desktop-kit/pull/38) or later), not
 before and not after: with an older kit nothing runs the script and the inputs are
@@ -221,6 +227,14 @@ older one a repeated run could leave the release a draft
   `<div id="root"></div>`.
 - **The window** must have a page of some kind on Linux and Windows. On macOS the
   window is not checked, only that the app goes on running.
+- **Every app is killed while it opens,** at five moments between its first process
+  and its first page. With `with-app` nothing from its folder may be left 20
+  seconds later; with `next-start` nothing of that may be left after the next
+  start. The log has the moments. At best that finds most of the faults that show
+  only sometimes. This does not replace an app's own test.
+- **What runs from its folder** is known by the program's own path, whatever name
+  a server gives itself. On Windows it is known by that alone, so a server that is
+  a script for a program outside the folder is not seen there.
 - **On Ubuntu** all that happens in a container with nothing but the package and
   what Ubuntu installs with it. For a `.deb` that is what it depends on, and what
   those packages recommend; on the oldest Ubuntu it is also started without the

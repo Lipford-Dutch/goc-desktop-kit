@@ -45,6 +45,10 @@ for example when it crashes or is killed: the system closes the input then. With
 the other two nobody is left to ask, and the server goes on running until the app
 is started again, which stops it first.
 
+**After its input closes, a server ends itself within the time it has, also if one
+of its own parts does not answer.** A part that is still starting may not hear that
+it should stop, and there is no app any more to kill the server that waits for it.
+
 Plugins and commands only one app has go in through `Shell::extend`.
 
 ### Before the server

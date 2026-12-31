@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Installs a finished package in a plain Ubuntu, starts it as a person does, and
 # waits until its window and its server have a page.
-# Usage: start-linux.sh <file.deb or file.AppImage> <Ubuntu, like 24.04> [bare]
+# Usage: start-linux.sh <file.deb or file.AppImage> <Ubuntu, like 24.04> [bare | killed]
 # With `bare` a .deb gets only what it depends on, not what Ubuntu recommends.
+# With `killed` a .deb is also killed while it opens, see kill_opening.py: PRODUCT
+# is its name, SERVER_ENDS what it promises.
 #
 # The container has nothing the package does not ask for, which a runner has. So
 # the screen and what asks for the page are outside it.
@@ -39,6 +41,7 @@ if [ "$1" = inside ]; then
       ;;
   esac
   useradd --create-home person
+  echo "$program" > /tmp/program
   touch /tmp/started
   runuser -u person -- "$program" > /tmp/app.log 2>&1 || true
   touch /tmp/ended
@@ -83,6 +86,17 @@ ask() {
   mapfile -t list < <(ports)
   sudo nsenter -t "$pid" -n python3 "$here/ask_page.py" ${list[@]+"${list[@]}"}
 }
+logs() {
+  # shellcheck disable=SC2016 # The container's shell fills these in.
+  inside bash -c 'cat /tmp/app.log
+    find /home/person -name "*.log" -size +0 | while read -r log; do echo "== $log"; tail -n 200 "$log"; done'
+}
+killed() {
+  [ "$mode" = killed ] || return 0
+  inside bash -c 'runuser -u person -- kill -9 -1; apt-get install -y python3 > /dev/null 2>&1' || true
+  inside runuser -u person -- python3 /kit/kill_opening.py \
+    "$(inside cat /tmp/program)" "/usr/lib/$PRODUCT" "$SERVER_ENDS"
+}
 said="It has no page after two minutes."
 for ((i = 0; i < 120; i++)); do
   sleep 1
@@ -96,14 +110,13 @@ for ((i = 0; i < 120; i++)); do
     [ "$code" -eq 0 ] || { said="It had a page, but not 5 seconds later. $again" && break; }
     if has_window; then
       echo "$what: it runs. $answer"
+      killed || { logs; exit 1; }
       exit 0
     fi
     said="Its window went away."
     break
   fi
 done
-# shellcheck disable=SC2016 # The container's shell fills these in.
-inside bash -c 'cat /tmp/app.log
-find /home/person -name "*.log" -size +0 | while read -r log; do echo "== $log"; tail -n 200 "$log"; done'
+logs
 echo "::error::$what: it does not run. $said"
 exit 1

@@ -107,17 +107,17 @@ def ask(port):
     return f"{url} answers 200, and so do the {len(files)} files it names"
 
 
-def main(*ports):
+def main(*ports, say=print):
     for port in ports:
         try:
             found = ask(port)
         except Broken as why:
-            print(f"The app's page is broken: {why}")
+            say(f"The app's page is broken: {why}")
             return 1
         except (OSError, HTTPException):
             continue  # Not listening yet or no longer, or it is not a web server.
         if found:
-            print(found)
+            say(found)
             return 0
     return 2
 
