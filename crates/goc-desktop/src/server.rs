@@ -1,7 +1,7 @@
 //! The bundled server on this computer: its port, starting it, stopping it
 //! gently, and finding one that a crashed app left behind.
 
-use crate::files::{create_private_dir, random_hex, system_program, write_private};
+use crate::files::{create_private_dir, note_private, random_hex, system_program, write_private};
 use crate::lock::Lock;
 use crate::resources::Resources;
 use serde::{Deserialize, Serialize};
@@ -418,6 +418,7 @@ impl ServerProcess {
         log: &Log,
         lock: Lock,
         called: &'static str,
+        made: impl FnOnce(u32),
     ) -> Result<Arc<Self>, String> {
         log.trim(LOG_MAX_BYTES);
         let (out, err) = log.outputs();
@@ -432,7 +433,7 @@ impl ServerProcess {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let mut child = lock.spawn(&mut command).map_err(|e| {
+        let mut child = lock.spawn(&mut command, made).map_err(|e| {
             format!(
                 "Could not start {}: {e}.",
                 Path::new(command.get_program()).display()
@@ -770,6 +771,9 @@ mod job {
 /// here does. Not which program it runs: a start script that ends in `exec`
 /// becomes another one and is still the same process.
 ///
+/// The system itself is asked and no other program, which would take its time: a
+/// server whose app dies before it is noted cannot be stopped by the next start.
+///
 /// Linux counts from the start of the system, in hundredths of a second, so
 /// which start of the system it was belongs to it.
 #[cfg(target_os = "linux")]
@@ -783,10 +787,58 @@ fn identity(pid: u32) -> Option<String> {
     leads.then(|| format!("{} {started}", boot.trim()))
 }
 
-/// To the second. For another process to have the same pid and second, the
-/// system would have to go through every pid there is within it.
+/// macOS says it to the millionth of a second.
 #[cfg(target_os = "macos")]
 fn identity(pid: u32) -> Option<String> {
+    let asked = libc::pid_t::try_from(pid).ok()?;
+    let mut info = std::mem::MaybeUninit::<libc::proc_bsdinfo>::uninit();
+    let size = size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is as long as is said here, and is read only if the system
+    // has written all of it. One that has ended is not found.
+    let info = unsafe {
+        let to = info.as_mut_ptr().cast();
+        if libc::proc_pidinfo(asked, libc::PROC_PIDTBSDINFO, 0, to, size) != size {
+            return None;
+        }
+        info.assume_init()
+    };
+    (info.pbi_pgid == pid).then(|| format!("{}.{:06}", info.pbi_start_tvsec, info.pbi_start_tvusec))
+}
+
+/// To less than a millionth of a second. Windows has no groups to lead.
+#[cfg(windows)]
+fn identity(pid: u32) -> Option<String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{FILETIME, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE,
+    };
+    let rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
+    // SAFETY: any number may be asked for, and the handle is this function's own.
+    let process = unsafe {
+        let handle = OpenProcess(rights, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        OwnedHandle::from_raw_handle(handle)
+    };
+    let mut times = [FILETIME::default(); 4];
+    let [started, ended, kernel, user] = &mut times;
+    // SAFETY: the handle is open, and all four times are written to only.
+    let known = unsafe { GetProcessTimes(process.as_raw_handle(), started, ended, kernel, user) };
+    // One that has ended can still be opened while somebody has a handle of it.
+    // SAFETY: the handle is open.
+    let runs = unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_TIMEOUT;
+    let started = u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime);
+    (known != 0 && runs).then(|| started.to_string())
+}
+
+/// The same, as earlier versions of the shell noted it, with a colon in it: the
+/// app may have been updated since. Only to read, as `ps` and PowerShell take
+/// their time.
+#[cfg(target_os = "macos")]
+fn earlier_identity(pid: u32) -> Option<String> {
     let out = quiet("ps")?
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
@@ -798,9 +850,8 @@ fn identity(pid: u32) -> Option<String> {
     (out.status.success() && group == pid.to_string()).then(|| started.trim().to_string())
 }
 
-/// To less than a millionth of a second. Windows has no groups to lead.
 #[cfg(windows)]
-fn identity(pid: u32) -> Option<String> {
+fn earlier_identity(pid: u32) -> Option<String> {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
          if ($p) {{ $p.CreationDate.ToUniversalTime().ToString('o') }}"
@@ -813,10 +864,26 @@ fn identity(pid: u32) -> Option<String> {
     (out.status.success() && !line.is_empty()).then_some(line)
 }
 
+/// Linux has always noted it in the one form.
+#[cfg(target_os = "linux")]
+fn earlier_identity(_: u32) -> Option<String> {
+    None
+}
+
+/// Whether `pid` is still the process that was noted as `noted`.
+fn is_still(pid: u32, noted: &str) -> bool {
+    let now = if noted.contains(':') {
+        earlier_identity(pid)
+    } else {
+        identity(pid)
+    };
+    now.as_deref() == Some(noted)
+}
+
 /// The server that is running, for a later launch to find after a crash.
 #[derive(Serialize, Deserialize)]
 struct Record {
-    /// 0 from just before a start until the server is known.
+    /// 0 if an earlier version of the shell died before it knew it.
     pid: u32,
     /// It is the step before the server, which is asked to stop by a signal
     /// whatever the server's own way is.
@@ -890,8 +957,7 @@ impl Lifecycle {
         Ok(())
     }
 
-    /// Starts the server, which gets `lock`. It is noted before, so that a
-    /// later launch can name it, and [`record`](Self::record) completes that.
+    /// Starts the server, which gets `lock`, and notes it for a later launch.
     pub fn start(
         &self,
         launch: Launch,
@@ -930,15 +996,22 @@ impl Lifecycle {
         lock: Lock,
         preparing: bool,
     ) -> Result<Arc<ServerProcess>, String> {
-        self.save_record(&Record {
-            pid: 0,
-            preparing,
-            port,
-            data_dir: self.data_dir.clone(),
-            program: launch.program(),
-            identity: String::new(),
-            control: None,
-        });
+        let program = launch.program();
+        let to_ask = matches!(method, StopMethod::Request { .. }).then(|| control.clone());
+        // Whole from the first, so that the next launch can end the process if
+        // this one does not get to.
+        let note = |pid| match identity(pid) {
+            Some(identity) => self.save_record(&Record {
+                pid,
+                preparing,
+                port,
+                data_dir: self.data_dir.clone(),
+                program,
+                identity,
+                control: to_ask,
+            }),
+            None => self.forget(), // It has ended.
+        };
         ServerProcess::start(
             launch.command,
             method,
@@ -946,13 +1019,14 @@ impl Lifecycle {
             &self.log,
             lock,
             called(preparing),
+            note,
         )
         .inspect_err(|_| self.forget())
     }
 
     fn save_record(&self, record: &Record) {
         if let Ok(json) = serde_json::to_vec_pretty(record) {
-            let _ = write_private(&self.record_path(), &json);
+            let _ = note_private(&self.record_path(), &json);
         }
     }
 
@@ -961,24 +1035,6 @@ impl Lifecycle {
         serde_json::from_slice(&raw)
             .ok()
             .filter(|r: &Record| r.data_dir == self.data_dir)
-    }
-
-    /// Completes the note of a start, so that the next launch can end the
-    /// server if this one does not get to.
-    pub fn record(&self, server: &ServerProcess) {
-        let Some(identity) = identity(server.pid) else {
-            return;
-        };
-        // Gone if the server was stopped in the meantime.
-        if let Some(note) = self.read_record() {
-            self.save_record(&Record {
-                pid: server.pid,
-                identity,
-                control: matches!(server.method, StopMethod::Request { .. })
-                    .then(|| server.control.clone()),
-                ..note
-            });
-        }
     }
 
     fn forget(&self) {
@@ -1019,7 +1075,7 @@ impl Lifecycle {
         if record.pid <= 1 || i32::try_from(record.pid).is_err() {
             return;
         }
-        let still_it = || identity(record.pid).as_deref() == Some(record.identity.as_str());
+        let still_it = || is_still(record.pid, &record.identity);
         if !still_it() {
             return;
         }
@@ -1216,6 +1272,33 @@ mod tests {
         assert_eq!(read("app.log"), "[desktop] second\n");
     }
 
+    fn noted(life: &Lifecycle) -> serde_json::Value {
+        serde_json::from_slice(&fs::read(life.record_path()).unwrap()).unwrap()
+    }
+
+    fn amend(life: &Lifecycle, change: impl FnOnce(&mut serde_json::Value)) {
+        let mut note = noted(life);
+        change(&mut note);
+        fs::write(life.record_path(), note.to_string()).unwrap();
+    }
+
+    /// Writes the note of a server on port 9 as version 0.2.0 of the shell did,
+    /// and says how that told the process from others.
+    fn note_as_before(life: &Lifecycle, pid: u32) -> String {
+        let how = if cfg!(target_os = "linux") {
+            identity(pid)
+        } else {
+            earlier_identity(pid)
+        }
+        .unwrap();
+        let (folder, how_json) = (serde_json::json!(life.data_dir), serde_json::json!(how));
+        let note = format!(
+            r#"{{"pid": {pid}, "preparing": false, "port": 9, "data_dir": {folder}, "program": "sleep", "identity": {how_json}, "control": null}}"#
+        );
+        fs::write(life.record_path(), note).unwrap();
+        how
+    }
+
     #[cfg(windows)]
     mod windows {
         use super::*;
@@ -1260,17 +1343,61 @@ mod tests {
         }
 
         #[test]
+        fn a_process_is_told_from_others_until_it_ends() {
+            let mut children =
+                [ping(), ping()].map(|mut c| c.stdout(Stdio::null()).spawn().unwrap());
+            let found = children.each_ref().map(|c| identity(c.id()));
+            let again = identity(children[0].id());
+            for child in &mut children {
+                child.kill().unwrap();
+                child.wait().unwrap();
+            }
+            assert!(found[0].is_some() && found[0] == again && found[0] != found[1]);
+            // The handle is still open here.
+            assert_eq!(identity(children[0].id()), None);
+        }
+
+        #[test]
         fn a_leftover_is_ended_only_if_it_was_recorded() {
             let dir = TempDir::new();
             let server = begin(&lifecycle(&dir), ping());
+            let note = noted(&lifecycle(&dir));
+            // As earlier versions of the shell noted a start at first.
+            amend(&lifecycle(&dir), |n| {
+                n["pid"] = 0.into();
+                n["identity"] = "".into();
+            });
             let refused = lifecycle(&dir).stop_leftover(METHOD).err();
+            amend(&lifecycle(&dir), |n| *n = note);
             let alive = server.ended().is_none();
-            lifecycle(&dir).record(&server);
             let stopped = lifecycle(&dir).stop_leftover(METHOD).is_ok();
             let ended = server.wait(LONG);
             server.stop();
             assert!(refused.unwrap().contains("quit ping in Task Manager"));
             assert!(alive && stopped && ended);
+        }
+
+        #[test]
+        fn a_server_is_noted_whole_by_the_time_its_start_returns() {
+            let dir = TempDir::new();
+            let server = begin(&lifecycle(&dir), ping());
+            let note = noted(&lifecycle(&dir));
+            let is = identity(server.pid);
+            server.stop();
+            assert_eq!(note["pid"], server.pid);
+            assert!(is.is_some() && note["identity"].as_str() == is.as_deref());
+        }
+
+        #[test]
+        fn a_server_an_earlier_version_noted_is_stopped() {
+            let dir = TempDir::new();
+            let server = begin(&lifecycle(&dir), ping());
+            let was = note_as_before(&lifecycle(&dir), server.pid);
+            let stopped = lifecycle(&dir).stop_leftover(METHOD).is_ok();
+            let ended = server.wait(LONG);
+            server.stop();
+            assert!(was.contains(':'), "{was}");
+            assert!(stopped && ended);
         }
     }
 
@@ -1454,7 +1581,6 @@ mod tests {
             let (control, answer) = control_server("HTTP/1.1 200 OK\r\n\r\n", || {});
             let token = control.token.clone();
             let server = begin(&life, sleep(), method, control);
-            life.record(&server);
             life.stop_leftover(method).unwrap();
             assert!(answer.join().unwrap().contains(&token));
             // It did not stop, so it was killed.
@@ -1521,8 +1647,7 @@ mod tests {
             // The next run does.
             let dir = TempDir::new();
             let life = lifecycle(&dir);
-            let server = begin(&life, shell(&script), method, control());
-            life.record(&server);
+            let _server = begin(&life, shell(&script), method, control());
             let left = child(&dir);
             life.stop_leftover(method).unwrap();
             assert_ended(&left);
@@ -1644,12 +1769,40 @@ mod tests {
         fn a_server_left_by_a_crash_is_stopped_at_the_next_start() {
             let dir = TempDir::new();
             let server = sleeping(&lifecycle(&dir));
-            lifecycle(&dir).record(&server);
             lifecycle(&dir)
                 .stop_leftover(StopMethod::Terminate(LONG))
                 .unwrap();
             assert!(server.wait(LONG));
             assert!(!dir.0.join("config").join(RECORD_FILE).exists());
+        }
+
+        #[test]
+        fn a_server_is_noted_whole_by_the_time_its_start_returns() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let server = sleeping(&life);
+            let note = noted(&life);
+            assert_eq!(note["pid"], server.pid);
+            assert_eq!(note["identity"], identity(server.pid).unwrap());
+        }
+
+        #[test]
+        fn a_server_an_earlier_version_noted_is_stopped() {
+            let dir = TempDir::new();
+            let life = lifecycle(&dir);
+            let method = StopMethod::Terminate(LONG);
+            let server = sleeping(&life);
+            let was = note_as_before(&life, server.pid);
+            assert_eq!(was.contains(':'), cfg!(target_os = "macos"), "{was}");
+            // Another start with the same number is not it.
+            let other = was.replace(['1', '2'], "3");
+            amend(&life, |note| note["identity"] = other.into());
+            assert!(life.stop_leftover(method).is_err());
+            assert!(server.ended().is_none());
+
+            amend(&life, |note| note["identity"] = was.into());
+            life.stop_leftover(method).unwrap();
+            assert!(server.wait(LONG));
         }
 
         #[test]
@@ -1660,7 +1813,6 @@ mod tests {
             let method = StopMethod::Terminate(LONG);
             let server = begin(&life, shell(script), method, control());
             // The app dies while the script is still running.
-            life.record(&server);
             wait_for(&dir, "server");
             thread::sleep(Duration::from_millis(200));
             life.stop_leftover(method).unwrap();
@@ -1673,6 +1825,11 @@ mod tests {
             let method = StopMethod::Terminate(LONG);
             // It never listens, as one that is still getting ready.
             let server = sleeping(&lifecycle(&dir));
+            // As earlier versions of the shell noted a start at first.
+            amend(&lifecycle(&dir), |note| {
+                note["pid"] = 0.into();
+                note["identity"] = "".into();
+            });
             for _ in 0..2 {
                 let why = lifecycle(&dir).stop_leftover(method).err().unwrap();
                 assert!(
@@ -1690,6 +1847,7 @@ mod tests {
             let lock = life.stop_leftover(method).unwrap();
             let named = Running(life.start(launch, method, control(), 9, lock).unwrap());
             named.watch(|_, _| {});
+            amend(&life, |note| note["pid"] = 0.into());
             let why = life.stop_leftover(method).err().unwrap();
             assert!(why.contains("quit beam.smp in"), "{why}");
 
@@ -1742,8 +1900,8 @@ mod tests {
                 let method = StopMethod::CloseInput(LONG);
                 let script = "cat; sleep 1.5; echo saved";
                 let server = begin(&life, shell(script), method, control());
-                if recorded {
-                    life.record(&server);
+                if !recorded {
+                    life.forget();
                 }
                 // The app dies.
                 drop(server.input.lock().unwrap().take());
@@ -1770,7 +1928,6 @@ mod tests {
                         .unwrap(),
                 );
                 step.watch(|_, _| {});
-                life.record(&step);
                 wait_for(&dir, "up");
                 let begun = Instant::now();
                 assert!(life.stop_leftover(method).is_ok());
@@ -1814,8 +1971,8 @@ mod tests {
             let dir = TempDir::new();
             let life = lifecycle(&dir);
             let first = sleeping(&life);
-            // macOS says when to the second.
-            thread::sleep(Duration::from_millis(1100));
+            // Linux says when to a hundredth of a second.
+            thread::sleep(Duration::from_millis(50));
             let second = sleeping(&lifecycle(&TempDir::new()));
             assert!(identity(first.pid).is_some());
             assert_eq!(identity(first.pid), identity(first.pid));
@@ -1829,7 +1986,6 @@ mod tests {
             let dir = TempDir::new();
             let life = lifecycle(&dir);
             let server = sleeping(&life);
-            life.record(&server);
             let path = dir.0.join("config").join(RECORD_FILE);
             let good: serde_json::Value =
                 serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -1862,7 +2018,6 @@ mod tests {
             let life = lifecycle(&dir);
             assert!(life.wait_idle(Duration::ZERO));
             let server = sleeping(&life);
-            life.record(&server);
             life.stop_in_background(server.clone());
             assert!(life.wait_idle(LONG));
             assert!(server.ended().is_some());
