@@ -202,18 +202,29 @@ older one a repeated run could leave the release a draft
 - **The stage action** runs on those systems, on macOS with
   `MACOSX_DEPLOYMENT_TARGET` set. A library or a language it downloads must be
   made for that system too: "for macOS 14" is right, "for macOS 26" is not.
-- **Every program and library in the finished files is checked.** On macOS and
-  Windows for the system version it asks for, on Ubuntu for each version of each
-  system library.
-- **Every package is installed and started** as a person does. The server has to
-  answer, and on Linux and Windows the window has to have a page. On Ubuntu that
-  is in a container with nothing but what the package asks for. For an AppImage
-  that is a short list of libraries that every desktop has,
-  `scripts/desktop-libraries.txt`.
+- **Every program and library in the finished files is checked.** On Ubuntu for
+  each version of each system library. On macOS and Windows only the system
+  version that the file itself declares is read.
+- **Every package is installed and started** as a person does, and its server is
+  asked for the first page. What `/` leads to, on the same address, must answer
+  200, and so must every script, style and picture that the page names. An answer
+  of 500, or a page that is not there, ends the check at once, with the end of
+  the app's own log files.
+- **The window** must have a page of some kind on Linux and Windows. On macOS the
+  window is not checked, only that the app goes on running.
+- **On Ubuntu** all that happens in a container with nothing but the package and
+  what Ubuntu installs with it. For a `.deb` that is what it depends on, and what
+  those packages recommend; on the oldest Ubuntu it is also started without the
+  recommended ones. For an AppImage it is a short list of libraries that every
+  desktop has, `scripts/desktop-libraries.txt`.
+- **An app that needs time zones** lists `tzdata` in the `Depends` of its `.deb`
+  (`bundle.linux.deb.depends` in `tauri.conf.json`). Ubuntu only recommends it.
 - **What this does not show:** GitHub has no Windows 10, and its macOS 15 is the
   newest 15. A function that came with 15.4 is there, but not on a Mac with 15.0.
-- **A version of an app that asks for more than the last one did** does not open
-  on older systems. Say so in its release notes.
+
+**For the release notes of an app:** the first version built with this kit needs
+macOS 15, whatever `minimumSystemVersion` the app has set. The version before it
+stays the last one for an older Mac.
 
 ## Proving a change
 

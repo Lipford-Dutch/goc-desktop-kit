@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Puts the app of a finished disk image on this Mac, opens it as a person does,
-# and waits until its server answers.
+# and waits until its server has a page. It does not look at the window.
 # Usage: start-macos.sh <file.dmg>
 set -euo pipefail
 mount="$(mktemp -d)" home="$(mktemp -d)"
@@ -18,19 +18,24 @@ family() {
   echo "$1"
   for child in $(pgrep -P "$1"); do family "$child"; done
 }
+said="It has no page after two minutes."
 for ((i = 0; i < 120; i++)); do
   sleep 1
   pid="$(pgrep -f "$home/.*/Contents/MacOS/" | head -1)" || continue
   [ -n "$pid" ] || continue
-  for port in $(lsof -nP -a -p "$(family "$pid" | paste -sd, -)" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n.*://p' | sort -u); do
-    status="$(curl -s -o /dev/null --max-time 30 -w '%{http_code}' "http://127.0.0.1:$port/")" || true
-    echo "port $port: $status"
-    [[ "$status" == [23]* ]] || continue
+  ports=()
+  while read -r port; do ports+=("$port"); done < <(lsof -nP -a -p "$(family "$pid" | paste -sd, -)" -iTCP -sTCP:LISTEN -Fn | sed -n 's/^n.*://p' | sort -u)
+  code=0
+  answer="$(python3 "$(dirname "$0")/ask_page.py" ${ports[@]+"${ports[@]}"})" || code=$?
+  [ "$code" -ne 1 ] || { said="$answer" && break; }
+  if [ "$code" -eq 0 ]; then
     sleep 5 # Long enough for the app to end again.
-    kill "$pid" || break 2
-    echo "$(basename "$1") runs on macOS $(sw_vers -productVersion), and its server answers"
+    kill "$pid" || { said="It ended." && break; }
+    echo "$(basename "$1") on macOS $(sw_vers -productVersion): it runs. $answer"
     exit 0
-  done
+  fi
 done
-echo "::error::$(basename "$1") does not run on macOS $(sw_vers -productVersion)"
+find "$HOME/Library/Logs" "$HOME/Library/Application Support" -name '*.log' -size +0 -newer "$mount" 2> /dev/null |
+  while read -r log; do echo "== $log"; tail -n 200 "$log"; done || true
+echo "::error::$(basename "$1") on macOS $(sw_vers -productVersion): it does not run. $said"
 exit 1

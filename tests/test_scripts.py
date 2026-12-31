@@ -12,9 +12,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -121,6 +123,68 @@ Version needs section '.gnu.version_r' contains 2 entries:
             return bytes(data)
         for asked, count in (((6, 0), (6, 2)), 0), (((10, 0), (10, 0)), 0), (((6, 0), (10, 1)), 1), (((11, 0), (6, 0)), 1):
             self.assertEqual(len(self.found(check_oldest.windows, None, "10.0", program(*asked))), count, asked)
+
+
+class AskPage(unittest.TestCase):
+    """CI runs these on each system too."""
+
+    PAGE = (200, "text/html; charset=utf-8", b"""<link rel="icon" href="icon.svg"><link rel=canonical href=/no>
+<link rel="stylesheet" href="/app.css"><script src="/app.js"></script><img src="https://example.com/far.png">
+<img src="data:image/png;base64,AA">""")
+    FILES = {"/icon.svg": (200, "image/svg+xml", b"x"), "/app.css": (200, "text/css", b"x"),
+             "/app.js": (200, "text/javascript", b"x")}
+
+    def ask(self, answers):
+        """Its exit code and what it says about a server with these answers."""
+        class Server(BaseHTTPRequestHandler):
+            def do_GET(self):
+                status, kind, body = answers.get(self.path, (404, "text/html", b"no"))
+                if self.path == "/signed-in" and "seen=1" not in self.headers.get("Cookie", ""):
+                    status = 500
+                self.send_response(status)
+                if 300 <= status < 400:
+                    self.send_header("Location", kind)
+                    self.send_header("Set-Cookie", "seen=1")
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Server) as server, ThreadingHTTPServer(("127.0.0.1", 0), Server) as gone:
+            gone.server_close()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            done = subprocess.run([sys.executable, SCRIPTS / "ask_page.py", str(gone.server_port), str(server.server_port)],
+                                  capture_output=True, text=True, check=False)
+            server.shutdown()
+        self.assertEqual(done.stderr, "")
+        return done.returncode, done.stdout
+
+    def test_a_page_with_its_files(self):
+        for first in ({"/": self.PAGE}, {"/": (302, "/setup", b""), "/setup": self.PAGE},
+                      {"/": (302, "/signed-in", b""), "/signed-in": self.PAGE}):
+            code, said = self.ask(self.FILES | first)
+            self.assertEqual(code, 0, said)
+            self.assertIn("the 3 files it names", said)
+
+    def test_a_page_that_is_broken(self):
+        for answers, why in (
+            ({"/": (500, "text/html", b"")}, "/ answers 500"),
+            ({"/": (302, "/setup", b""), "/setup": (500, "text/html", b"")}, "/setup answers 500"),
+            ({"/": (302, "/setup", b"")}, "/setup answers 404"),
+            ({"/": (302, "http://example.com/", b"")}, "leads away"),
+            ({"/": (302, "/", b"")}, "for ever"),
+            (self.FILES | {"/": self.PAGE, "/app.css": (404, "text/css", b"")}, "/app.css, which answers 404"),
+        ):
+            code, said = self.ask(answers)
+            self.assertEqual(code, 1, said)
+            self.assertIn(why, said)
+
+    def test_no_page_yet(self):
+        for answer in ((403, "text/html", b""), (503, "text/html", b""), (200, "application/json", b"{}")):
+            self.assertEqual(self.ask({"/": answer}), (2, ""))
 
 
 class Entitlements(unittest.TestCase):

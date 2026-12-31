@@ -484,7 +484,7 @@ jobs:
           - { platform: windows, system: windows }
           - { platform: linux, system: ubuntu }
     runs-on: ${{ needs.meta.outputs[format('{0}-runner', matrix.system)] }}
-    timeout-minutes: 30
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -524,10 +524,10 @@ jobs:
           OWN_SHELL: ${{ inputs.own_shell }}
           OLDEST: ${{ needs.meta.outputs[matrix.system] }}
         run: bash scripts/check-installers.sh dist-desktop described
-      - name: Start the app, and wait for its server to answer (macOS)
+      - name: Start the app, and wait for its page (macOS)
         if: matrix.platform == 'macos'
         run: bash scripts/start-macos.sh dist-desktop/*.dmg
-      - name: Start the app, and wait for its server to answer (Windows)
+      - name: Start the app, and wait for its page (Windows)
         if: matrix.platform == 'windows'
         env:
           PRODUCT: ${{ inputs.product }}
@@ -535,14 +535,16 @@ jobs:
       - name: Start each package in the oldest and the newest Ubuntu
         if: matrix.platform == 'linux'
         env:
-          SYSTEMS: ${{ needs.meta.outputs.ubuntu }} ${{ needs.meta.outputs.newest-ubuntu }}
+          OLDEST: ${{ needs.meta.outputs.ubuntu }}
+          NEWEST: ${{ needs.meta.outputs.newest-ubuntu }}
         # -ac: a program in a container may use the screen.
         run: |
-          for system in $SYSTEMS; do
-            for package in dist-desktop/*.deb dist-desktop/*.AppImage; do
-              xvfb-run -a -s '-ac -screen 0 1280x800x24' bash scripts/start-linux.sh "$package" "$system"
-            done
+          start() { xvfb-run -a -s '-ac -screen 0 1280x800x24' bash scripts/start-linux.sh "$@"; }
+          for system in "$OLDEST" "$NEWEST"; do
+            start dist-desktop/*.deb "$system"
+            start dist-desktop/*.AppImage "$system"
           done
+          start dist-desktop/*.deb "$OLDEST" bare
       - name: Compare with ${{ inputs.compare_with || 'nothing' }}
         if: inputs.compare_with != ''
         env:
