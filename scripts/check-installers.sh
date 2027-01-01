@@ -11,6 +11,7 @@
 # OWN_SHELL: true if the app does not use the kit's crate, so its program cannot
 # be asked. OLDEST: the oldest system it must run on, as check_oldest.py takes it.
 # ENTITLEMENTS: what its Mac programs must have, as entitlements.py read it.
+# MACOS_LIFECYCLE_CHECK: true to require macos-lifecycle-check.sh beside BOOT_CHECK.
 set -euo pipefail
 shopt -s nullglob
 dist="$1" out="$2" checking=true
@@ -164,6 +165,12 @@ for dmg in "$dist"/*.dmg; do
   } > "$out/dmg.txt"
   # From the image itself, which cannot be written to.
   check_programs "$app" "$app/Contents/Resources" "$name"
+  # Even an allow-default sandbox prevents spawning the setuid /bin/ps.
+  if "$checking" && [ "${MACOS_LIFECYCLE_CHECK:-false}" = true ] && [ "$(uname -s)" = Darwin ]; then
+    lifecycle="$(dirname "$BOOT_CHECK")/macos-lifecycle-check.sh"
+    [ -f "$lifecycle" ] || fail "Missing $lifecycle"
+    /bin/bash "$lifecycle" "$app/Contents/Resources"
+  fi
   hdiutil detach "$mount" -force > /dev/null
   mounted=""
 done

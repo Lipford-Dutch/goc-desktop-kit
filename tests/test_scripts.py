@@ -670,6 +670,21 @@ class Ask(unittest.TestCase):
         self.assertEqual(self.python(child + "; sys.stdout.flush(); import time; time.sleep(60)"), (1, ""))
 
 
+class InstalledEnvironment(unittest.TestCase):
+    def test_only_appimage_gets_time_zones_from_the_desktop(self):
+        script = (SCRIPTS / "start-linux.sh").read_text()
+        deb, image = script.split('case "$package" in')[1].split("esac")[0].split("*)")
+        self.assertEqual(re.findall(r"^ +install (.+)$", deb, re.M), ['"$package"'])
+        self.assertIn('install "${libraries[@]}" fonts-dejavu-core tzdata', image)
+        self.assertNotIn("tzdata", (SCRIPTS / "desktop-libraries.txt").read_text())
+
+    def test_macos_lifecycle_is_opt_in(self):
+        workflow = (SCRIPTS.parent / ".github/workflows/release-desktop.yml").read_text()
+        self.assertRegex(workflow, r"      macos_lifecycle_check:\n +description: .*\n +default: false\n +type: boolean")
+        step = workflow.split("      - name: Check the installers\n")[1].split("\n      - ")[0]
+        self.assertIn("MACOS_LIFECYCLE_CHECK: ${{ inputs.macos_lifecycle_check }}", step)
+
+
 @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "needs a Unix shell")
 class VersionInside(unittest.TestCase):
     """check-installers.sh with stand-ins for installers. Every version in one can
@@ -682,19 +697,21 @@ class VersionInside(unittest.TestCase):
         "dpkg-deb": 'if [ "$1" = -x ]; then mkdir -p "$3/usr/bin"; ' + PROGRAM % (("$3/usr/bin/app",) * 2)
         + '; elif [ $# -eq 3 ]; then echo "${DEB-1.2.3}"; else echo "Package: app"; fi',
         "sudo": "exit 0",
-        "hdiutil": """[ "$1" = attach ] || exit 0
+        "hdiutil": """if [ "$1" = detach ]; then echo "detach $2" >> "$TRACE"; exit 0; fi
 while [ $# -gt 1 ]; do [ "$1" != -mountpoint ] || m="$2"; shift; done
 mkdir -p "$m/App.app/Contents/MacOS"; ln -s /Applications "$m/Applications"
 """ + PROGRAM % (("$m/App.app/Contents/MacOS/app",) * 2),
         "plutil": """case "$2" in
 CFBundleShortVersionString) echo "${SHORT-1.2.3}" ;; CFBundleVersion) echo "${BUILD-1.2.3}" ;;
 LSMinimumSystemVersion) echo "${MINIMUM-15.0}" ;; *) echo app ;; esac""",
-        "sandbox-exec": "exit 0",
+        "sandbox-exec": """[[ "$1" = -p && "$2" = *'deny file-read'*'/opt/homebrew'*'/usr/local/Cellar'*'/usr/local/opt'* ]] || exit 2
+shift 2
+SANDBOX=yes exec "$@" """,
         "pwsh": 'mkdir -p "$TARGET"; touch "$TARGET/uninstall.exe"; ' + PROGRAM % (("$TARGET/app.exe",) * 2)
         + """; printf 'version installer: %s\\r\\nversion program: %s\\r\\n' "${INSTALLER-1.2.3}" "${INSTALLED-1.2.3}" """,
     }
 
-    def check(self, system, own_shell=False, server='echo "v1.2.3"', **versions):
+    def check(self, system, own_shell=False, server='echo "v1.2.3"', describe=False, hook=True, **versions):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             env = Compare.tools(self, tmp / "tools", system) | versions
@@ -703,7 +720,11 @@ LSMinimumSystemVersion) echo "${MINIMUM-15.0}" ;; *) echo app ;; esac""",
             for name in files[system]:
                 (tmp / "dist" / name).write_text(
                     "#!/bin/sh\nmkdir -p squashfs-root/usr/bin\n" + self.PROGRAM % (("squashfs-root/AppRun",) * 2))
-            (tmp / "boot.sh").write_text("exit 0\n")
+            (tmp / "boot.sh").write_text('echo "boot ${SANDBOX-no} $1" >> "$TRACE"\nexit "${BOOT_STATUS-0}"\n')
+            if hook:
+                (tmp / "macos-lifecycle-check.sh").write_text(
+                    'echo "lifecycle ${SANDBOX-no} $1" >> "$TRACE"\nexit "${HOOK_STATUS-0}"\n')
+            env["TRACE"] = str(tmp / "trace")
             (tmp / "server.sh").write_text(server + "\n")
             env |= {
                 "VERSION": "1.2.3", "SERVER_IS": "v1.2.3", "OWN_SHELL": str(own_shell).lower(),
@@ -711,11 +732,36 @@ LSMinimumSystemVersion) echo "${MINIMUM-15.0}" ;; *) echo app ;; esac""",
                 "BOOT_CHECK": str(tmp / "boot.sh"), "SERVER_VERSION": str(tmp / "server.sh"),
                 "OLDEST": "15.0", "GITHUB_STEP_SUMMARY": str(tmp / "summary"),
             }
-            done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out"],
+            args = ["describe"] if describe else []
+            done = subprocess.run(["bash", SCRIPTS / "check-installers.sh", tmp / "dist", tmp / "out", *args],
                                   env=env, capture_output=True, text=True, check=False)
+            self.trace = (tmp / "trace").read_text().splitlines() if (tmp / "trace").exists() else []
             summary = tmp / "summary"
             self.said = done.stdout
             return done.returncode, done.stderr, summary.read_text() if summary.exists() else ""
+
+    def test_macos_lifecycle(self):
+        for options, status in (({}, 0), ({"HOOK_STATUS": "17"}, 17), ({"BOOT_STATUS": "19"}, 19), ({"hook": False}, 1)):
+            with self.subTest(options):
+                code, error, _ = self.check("Darwin", MACOS_LIFECYCLE_CHECK="true", **options)
+                self.assertEqual(code, status, error)
+                mount = self.trace[-1].removeprefix("detach ")
+                resources = f"{mount}/App.app/Contents/Resources"
+                expected = [f"boot yes {resources}"]
+                if status in (0, 17):
+                    expected.append(f"lifecycle no {resources}")
+                self.assertEqual(self.trace, [*expected, f"detach {mount}"])
+
+    def test_lifecycle_skipped(self):
+        for system, options in (("Darwin", {}), ("Darwin", {"describe": True, "MACOS_LIFECYCLE_CHECK": "true"}),
+                                ("Linux", {"MACOS_LIFECYCLE_CHECK": "true"}), ("MINGW64_NT", {"MACOS_LIFECYCLE_CHECK": "true"})):
+            with self.subTest(system, **options):
+                code, error, _ = self.check(system, HOOK_STATUS="17", **options)
+                self.assertEqual(code, 0, error)
+                self.assertFalse(any(line.startswith("lifecycle") for line in self.trace))
+                if options.get("describe"):
+                    self.assertEqual(len(self.trace), 1)
+                    self.assertTrue(self.trace[0].startswith("detach "))
 
     def test_what_is_inside_is_listed(self):
         for system, count in (("Linux", 5), ("Darwin", 4), ("MINGW64_NT", 4)):

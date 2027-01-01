@@ -70,6 +70,18 @@ that it answers, stops it and starts it again. An app with background jobs stops
 the server in the middle of one and checks that the next start finishes it.
 `example/boot-check.sh` does. It must not write to the folder it is given.
 
+On macOS the whole boot check runs with Homebrew hidden. Even an allow-default
+sandbox blocks the setuid `/bin/ps`. For checks that need it, set
+`macos_lifecycle_check: true` under `with` and put `macos-lifecycle-check.sh`
+beside `boot-check.sh` in `desktop_dir` (default `desktop`). Keep the full boot
+check in place. After it passes, the same check job runs the second script with
+`/bin/bash` outside the sandbox, without signing secrets or checkout credentials.
+Its only argument is the same read-only `Contents/Resources` folder on the
+mounted app. Use fresh data and stop what you start before returning. A missing
+script or nonzero exit fails the check. The image is detached afterwards.
+This is off by default and never runs on other systems or when describing an
+older release.
+
 And `desktop/server-version.sh`, which gets the same folder, asks the server in it
 for its version and prints that and nothing else: one line, without the app's
 name. `example/server-version.sh` does. It must ask the server, for the version
@@ -326,7 +338,8 @@ that, so nothing here proves that an app starts on Windows 10.
   what Ubuntu installs with it. For a `.deb` that is what it depends on, and what
   those packages recommend; on the oldest Ubuntu it is also started without the
   recommended ones. For an AppImage it is a short list of libraries that every
-  desktop has, `scripts/desktop-libraries.txt`.
+  desktop has, `scripts/desktop-libraries.txt`, plus `fonts-dejavu-core` and
+  `tzdata` on both Ubuntu versions.
 - **An app that needs time zones** lists `tzdata` in the `Depends` of its `.deb`
   (`bundle.linux.deb.depends` in `tauri.conf.json`). Ubuntu only recommends it.
 - **What this does not show:** GitHub has no Windows 10, and its macOS 15 is the

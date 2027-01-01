@@ -31,9 +31,9 @@ if [ "$1" = inside ]; then
       program="$(dpkg -L "$(dpkg-deb -f "$package" Package)" | grep '^/usr/bin/.')"
       ;;
     *)
-      # What an AppImage leaves to the computer, and a font to write with.
+      # What an AppImage leaves to the computer, including a font and time zones.
       mapfile -t libraries < /kit/desktop-libraries.txt
-      install "${libraries[@]}" fonts-dejavu-core
+      install "${libraries[@]}" fonts-dejavu-core tzdata
       program=/usr/local/bin/app
       command install -m 755 "$package" "$program"
       # It would mount itself, which a container may not.

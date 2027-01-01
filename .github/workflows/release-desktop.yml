@@ -47,6 +47,10 @@ on:
         description: 'The desktop app does not use the goc-desktop crate, so its program cannot be asked its version'
         default: false
         type: boolean
+      macos_lifecycle_check:
+        description: 'Require macos-lifecycle-check.sh after the sandboxed boot check on the mounted Mac app'
+        default: false
+        type: boolean
       server_version:
         description: 'What server-version.sh prints: "label", "app" or "app-commit". docs/RELEASE.md has what each is'
         default: label
@@ -563,6 +567,7 @@ jobs:
           PRODUCT: ${{ inputs.product }}
           ENTITLEMENTS: ${{ needs.meta.outputs.entitlements }}
           BOOT_CHECK: app/${{ inputs.desktop_dir }}/boot-check.sh
+          MACOS_LIFECYCLE_CHECK: ${{ inputs.macos_lifecycle_check }}
           SERVER_VERSION: app/${{ inputs.desktop_dir }}/server-version.sh
           SERVER_IS: ${{ needs.meta.outputs.server }}
           OWN_SHELL: ${{ inputs.own_shell }}
